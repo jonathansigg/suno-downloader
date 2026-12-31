@@ -1,0 +1,794 @@
+#!/bin/sh
+# Stops a push that would publish private data. Install it with: sh .githooks/install.sh
+# What it finds, what it cannot find and how to make an exception: GUIDELINES.md in
+# https://github.com/BloodApps/BloodApps.github.io, which also has the original of this file.
+#
+#   as a git hook             checks every commit that the push would add
+#   pre-push --range A B      checks the commits of B that A does not have (GitHub Actions)
+#   pre-push --all            checks all files of the current commit
+if ! command -v perl >/dev/null 2>&1; then
+	echo "private data check: Perl is missing, so nothing was checked. Push stopped." >&2
+	exit 1
+fi
+exec perl -x "$0" "$@"
+#!perl
+use strict;
+use warnings;
+use IO::Handle ();
+use Encode ();
+use IPC::Open2 ();
+
+my $ALLOW_FILE = '.githooks/private-data-allow.txt';
+my $MAX_BLOB   = 100 * 1024 * 1024;
+my $CI         = $ENV{GITHUB_ACTIONS} ? 1 : 0;
+my $HEX        = qr/[0-9a-f]{40,64}/;
+
+# ---------------------------------------------------------------- what to look for
+
+# Where a key may start: not inside a word, but after a line break that is written as \n.
+my $START = qr/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))/;
+
+# Formats that nothing else has, so they also count inside binary files.
+# All repetitions have an upper limit, so that a very long line cannot stall the check.
+my @KEYS = (
+	['private key'          => qr/(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d|AGE-SECRET-KEY-1[0-9A-Z]{20})/],
+	['GitHub token'         => qr/$START(gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_\w{40,255})/],
+	['GitLab token'         => qr/$START(gl(?:pat|dt|rt|cbt)-[\w-]{20,255})/],
+	['Anthropic key'        => qr/$START(sk-ant-[\w-]{20,255})/],
+	['OpenAI key'           => qr/$START(sk-(?=[\w-]{0,200}?[A-Za-z0-9]{20})(?=[\w-]{0,200}?\d)(?=[\w-]{0,200}?[A-Z])[\w-]{32,255})/],
+	['AWS key'              => qr/$START((?:AKIA|ASIA)[A-Z0-9]{16})(?![A-Za-z0-9])/],
+	['Google key'           => qr/$START(AIza[\w-]{35}|GOCSPX-[\w-]{20,255}|ya29\.[\w-]{30,255})/],
+	['Slack token'          => qr/$START(xox[abeoprs]-[\w-]{10,255}|hooks\.slack\.com\/services\/T\w{1,40}\/B\w{1,40}\/\w{1,80})/],
+	['Discord webhook'      => qr/(discord(?:app)?\.com\/api\/webhooks\/\d{5,30}\/[\w-]{30,255})/],
+	['Telegram token'       => qr/$START(\d{8,10}:AA[\w-]{33})(?![\w-])/],
+	['Hugging Face token'   => qr/$START(hf_[A-Za-z0-9]{30,255})(?![A-Za-z0-9])/],
+	['npm token'            => qr/$START(npm_[A-Za-z0-9]{36})(?![A-Za-z0-9])/],
+	['PyPI token'           => qr/$START(pypi-AgE[\w-]{40,255})/],
+	['Stripe key'           => qr/$START([rs]k_live_[A-Za-z0-9]{16,255})/],
+	['SendGrid key'         => qr/$START(SG\.[\w-]{16,64}\.[\w-]{30,255})/],
+	['sign-in token (JWT)'  => qr/$START(eyJ[\w-]{10,3000}\.eyJ[\w-]{10,3000}\.[\w-]{10,3000})/],
+);
+
+# Every key above has one of these in it. Looking for them first makes the check much faster.
+my $KEY_HINT = qr/PRIVATE KEY|PuTTY-User|AGE-SECRET|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|gldt-|glrt-|glcbt-|sk-|AKIA|ASIA|AIza|GOCSPX-|ya29\.|xox|hooks\.slack|discord|:AA|hf_|npm_|pypi-|k_live_|SG\.|eyJ/;
+
+# Names of values that are secret, and endings that say that the value only describes the secret.
+my $SECRET_NAME = qr/passw(?:or)?d|passphrase|passwort|kennwort|pwd|(?<![A-Za-z])pass(?![A-Za-z])|(?-i:(?<=[a-z])Pass(?![A-Za-z]))|secret|token|credential|api[_-]?key|(?:access|account|auth|client|encrypt(?:ion)?|jwt|master|private|session|shared|signing|storage)[_-]?key|auth(?![a-z])/i;
+my $PASSWORD    = qr/passw(?:or)?d|passphrase|passwort|kennwort|pwd|pass$/i;
+my $ONLY_ABOUT  = qr/(?:tokeni[sz]|tokens$|tokens[_-]|(?:address|backend|class|count|dir|endpoint|error|field|file|format|header|hint|id|kind|label|len|length|limit|manager|message|method|model|name|path|placeholder|prefix|provider|ref|size|store|title|type|uri|url|version)s?$)/i;
+
+# Names in home folders that say nothing about a person. The last line has parts of web addresses such as /home/settings.
+my %NOBODY = map { $_ => 1 } qw(
+	user username yourname your-name name me you runner runneradmin claude ubuntu debian vagrant node vscode
+	codespace linuxbrew circleci travis jenkins shared public default admin administrator root app appuser dev
+	developer test tester testuser example alice bob foo bar someone nobody build builder docker
+	about api assets blog cart components contact dashboard docs feed help index login logout main menu news overview page pages products profile search shop static settings welcome
+);
+
+# What looks like the end of an address, but is a file name.
+my $NOT_A_TLD = qr/\.(?:png|jpe?g|webp|gif|svg|ico|avif|js|mjs|cjs|ts|tsx|css|json|html?|service|socket|timer|target|dll|toml|ya?ml|lock|txt|csv|key|pem|log)$/i;
+my $COMMON_TLD = qr/(?:com|net|org|info|io|dev|app|me|co|eu|ch|li|de|at|fr|it|es|pt|nl|be|lu|uk|ie|dk|se|no|fi|pl|cz|us|ca|au)/i;
+
+my $PLACEHOLDER = qr/example|placeholder|change[_-]?(?:me|this)|your[_-]|dummy|redacted|x{4,}|\*{3,}|\.{3}|\x{2026}|^<.*>$|^\$\w+$|\$\{|\$\(|\{\{|%\w+%|process\.env|os\.environ|getenv|secrets\./i;
+
+# Calling codes. After 1 (North America) there is never a 0 or 1.
+my $COUNTRY = qr/(?:1(?=[ .(\-]{0,3}[2-9])|7|2(?:[07]|[1-689]\d)|3(?:[0-469]|[578]\d)|4(?:[013-9]|2\d)|5(?:[1-8]|[09]\d)|6(?:[0-6]|[7-9]\d)|8(?:[1246]|[058]\d)|9(?:[0-58]|[679]\d))/;
+
+# Account number lengths, from the IBAN registry.
+my %IBAN = (
+	AT => 20, BE => 16, BG => 22, CH => 21, CY => 28, CZ => 24, DE => 22, DK => 18, EE => 20, ES => 24, FI => 18,
+	FR => 27, GB => 22, GR => 27, HR => 21, HU => 28, IE => 22, IS => 26, IT => 27, LI => 21, LT => 20, LU => 20,
+	LV => 21, MC => 27, MT => 31, NL => 18, NO => 15, PL => 28, PT => 25, RO => 24, SE => 24, SI => 19, SK => 24,
+	SM => 27, TR => 26, UA => 29,
+);
+
+my $RISKY_FILE = qr{(?:^|/)(?:
+	[^/]*\.env(?:\.(?!example$|sample$|template$|dist$)[^/]+)?
+	| id_(?:rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)[^/]*
+	| [^/]+\.(?:pem|key|p12|pfx|p8|jks|keystore|kdbx?|ppk|ovpn|mobileprovision|eml|mbox|msg|vcf|ics|har|sqlite3?|db)
+	| \.?(?:netrc|_netrc|pgpass|htpasswd|git-credentials|pypirc)
+	| (?:credentials|client_secret[^/]*|service[-_]?account[^/]*|token)\.json
+	| \.(?:aws|ssh|gnupg|kube)/(?!.*\.pub$).+
+	| [^/]*(?:dump|backup)[^/]*\.sql
+	| \.\w+_history
+	| (?:Login\ Data|Cookies|key4\.db|logins\.json|wallet\.dat)
+)$}xi;
+
+my $UNREADABLE = qr/\.(?:zip|7z|rar|gz|tgz|bz2|xz|zst|tar|pdf|docx?|xlsx?|pptx?|od[tsp]|pages|numbers|blend)$/i;
+my $PICTURE    = qr/\.(?:png|jpe?g|webp|gif|avif|heic|tiff?|bmp|mp4|mov|webm|mkv|mp3|wav|flac|ogg|m4a)$/i;
+
+# ---------------------------------------------------------------- git
+
+sub git_open {
+	my @args = @_;
+	open(my $fh, '-|', 'git', '--no-replace-objects', '-c', 'core.quotePath=false',
+		'-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'log.showSignature=false', @args)
+		or stop("git does not start: $!");
+	binmode $fh;
+	return $fh;
+}
+
+sub git_close {
+	my ($fh, @args) = @_;
+	close($fh) or stop("'git $args[0]' failed");
+}
+
+sub git_out {
+	my @args = @_;
+	my $fh = git_open(@args);
+	local $/;
+	my $out = <$fh>;
+	git_close($fh, @args);
+	return defined $out ? $out : '';
+}
+
+# One git process hands out all files, because starting one for each file takes much longer.
+my ($ask, $answer);
+
+sub blob {
+	my ($id) = @_;
+	if (!$ask) {
+		IPC::Open2::open2($answer, $ask, 'git', '--no-replace-objects', 'cat-file', '--batch');
+		binmode $_ for $ask, $answer;
+	}
+	print {$ask} "$id\n" or stop('git does not answer');
+	$ask->flush;
+	my $head = <$answer>;
+	my ($size) = defined $head ? $head =~ /^$HEX blob (\d+)$/ : ();
+	stop("cannot read the content $id") unless defined $size;
+	my ($data, $part) = ('', '');
+	my $left = $size + 1;    # and a line break at the end
+	while ($left > 0) {
+		my $got = read($answer, $part, $left > 1048576 ? 1048576 : $left) or stop("cannot read the content $id");
+		$left -= $got;
+		$data .= $part if $size <= $MAX_BLOB;
+	}
+	return if $size > $MAX_BLOB;
+	chop $data;
+	return $data;
+}
+
+sub git_ok {
+	my @args = @_;
+	open(my $err, '>&', \*STDERR);
+	open(STDERR, '>', '/dev/null');
+	my $ok = 0;
+	if (open(my $fh, '-|', 'git', '--no-replace-objects', @args)) {
+		1 while <$fh>;
+		$ok = close($fh) ? 1 : 0;
+	}
+	open(STDERR, '>&', $err);
+	return $ok;
+}
+
+# A mistake in this file must not let a push through.
+$SIG{__WARN__} = sub { stop("unexpected problem: $_[0]") };
+
+sub stop {
+	my ($why) = @_;
+	$why =~ s/\s+$//;
+	print STDERR "private data check: $why. The check is not complete, so the push is stopped.\n";
+	exit 1;
+}
+
+# ---------------------------------------------------------------- findings
+
+my (@found, @warned, %seen, %raw, @allow, %unread, %pictures);
+my ($commit, $accepted, $no_list) = ('', 0, 0);
+
+# $where is a path or "commit message" and the like, $raw is the private text itself.
+# It is never printed, because the output of GitHub Actions is public.
+sub report {
+	my ($where, $line, $kind, $raw, %opt) = @_;
+	return if $seen{"$where\0$kind\0$raw"}++;
+	for my $rule (@allow) {
+		if ("$where: $raw" =~ $rule) { $accepted++; return }
+	}
+	$raw{$_} = 1 for @{ $opt{hide} || [] };
+	$raw{$raw} = 1 unless $kind eq 'risky file' || $raw =~ /^(?:location|database)$/;
+	my $entry = { where => $where, line => $line, kind => $kind, hint => $opt{hint}, commit => $commit };
+	if ($opt{identity} && $CI) { push @warned, $entry }
+	else                       { push @found,  $entry }
+}
+
+sub load_allow {
+	my ($tip) = @_;
+	@allow = ();
+	%seen  = ();
+	return if git_out('ls-tree', '--full-tree', $tip, '--', $ALLOW_FILE) eq '';
+	for my $line (split /\n/, git_out('cat-file', 'blob', "$tip:$ALLOW_FILE")) {
+		$line =~ s/\r$//;
+		next if $line =~ /^\s*(?:#|$)/;
+		my $rule = eval { qr/$line/ } or stop("$ALLOW_FILE has a pattern that Perl does not understand: $line");
+		push @allow, $rule;
+	}
+}
+
+# Names, streets, nicknames: only the person knows them, so the list stays on their computer.
+my @words;
+
+sub words_file {
+	my $base = $ENV{XDG_CONFIG_HOME} || (($ENV{HOME} || '') . '/.config');
+	return "$base/bloodapps/private-words.txt";
+}
+
+# The same letter can be one character or a letter and an accent.
+my $NORMALIZE = eval { require Unicode::Normalize; 1 };
+sub one_form { return $NORMALIZE && $_[0] =~ /[^\x00-\x7f]/ ? Unicode::Normalize::NFC($_[0]) : $_[0] }
+
+sub load_words {
+	my $file = words_file();
+	if (!-e $file) { $no_list = 1; return }
+	stop("$file is not a file") unless -f $file;
+	open(my $fh, '<', $file) or stop("cannot read $file: $!");
+	binmode $fh;
+	my $number = 0;
+	while (my $word = <$fh>) {
+		$number++;
+		stop("$file has to be saved as UTF-8") if $word =~ /\0/;
+		$word =~ s/^\xEF\xBB\xBF//;
+		($word) = to_text($word);
+		$word =~ s/^\s+|\s+$//g;
+		next if $word eq '' || $word =~ /^#/;
+		if (length($word) < 3) { print STDERR "private data check: line $number of your private list is too short and is not used.\n"; next }
+		my $re = join '[\s_.\-]{0,3}', map { quotemeta } grep { $_ ne '' } split /[\s_.\-]+/, $word;
+		next if $re eq '';
+		$re = "(?<![\\p{L}\\p{N}])$re" if $word =~ /^[\p{L}\p{N}]/;
+		$re = "$re(?![\\p{L}\\p{N}])"  if $word =~ /[\p{L}\p{N}]$/;
+		push @words, { re => qr/($re)/i, line => $number, length => length $word };
+	}
+	close $fh;
+	$no_list = 1 unless @words;
+}
+
+# Text in UTF-8, and also in Latin-1 if it is not clean UTF-8.
+sub to_text {
+	my ($bytes) = @_;
+	return $bytes if $bytes !~ /[^\x00-\x7f]/;
+	my $copy = $bytes;
+	my $text = eval { Encode::decode('UTF-8', $copy, Encode::FB_CROAK) };
+	return one_form($text) if defined $text;
+	$copy = $bytes;
+	return (one_form(Encode::decode('UTF-8', $copy, Encode::FB_DEFAULT)), Encode::decode('ISO-8859-1', $bytes));
+}
+
+sub find_words {
+	my ($where, $line, $bytes, $min) = @_;
+	return unless @words;
+	for my $text (to_text($bytes)) {
+		for my $word (@words) {
+			next if $word->{length} < $min;
+			while ($text =~ /$word->{re}/g) {
+				my $found = $1;
+				my @hide = $NORMALIZE ? Encode::encode('UTF-8', Unicode::Normalize::NFD($found)) : ();
+				report($where, $line, 'word from your private list', Encode::encode('UTF-8', $found),
+					hint => "line $word->{line} of the list", hide => \@hide);
+			}
+		}
+	}
+}
+
+# ---------------------------------------------------------------- checks
+
+sub find_keys {
+	my ($where, $line, $text) = @_;
+	return unless $text =~ $KEY_HINT;
+	for my $key (@KEYS) {
+		while ($text =~ /$key->[1]/g) {
+			my $raw = $1;
+			next if $raw =~ /EXAMPLE|x{6,}|\*{3,}/i;
+			report($where, $line, $key->[0], $raw);
+		}
+	}
+}
+
+sub find_homes {
+	my ($where, $line, $text) = @_;
+	while ($text =~ m{(?:(?:(?<![\w.~%\@\-])|(?<=[\s"'=]-[A-Za-z])|(?<=/var)|(?<=/[a-z]))/(?:home|Users)/|(?<![A-Za-z])[A-Za-z]:[\\/]{1,4}Users[\\/]{1,4})([A-Za-z0-9\x80-\xff][\w.\-\x80-\xff]{0,60}(?: (?=[\w.\- ]{1,40}[\\/])[\w.\- ]{1,40})?)}g) {
+		my $name = $1;
+		$name =~ s/[.\-]+$//;
+		next if length($name) < 2 || $NOBODY{ lc $name };
+		report($where, $line, 'home folder with a user name', $name);
+	}
+}
+
+sub entropy {
+	my %n;
+	$n{$_}++ for split //, $_[0];
+	my $bits = 0;
+	$bits -= $_ / length($_[0]) * log($_ / length($_[0])) / log(2) for values %n;
+	return $bits;
+}
+
+sub iban_ok {
+	my ($iban) = @_;
+	my $moved = substr($iban, 4) . substr($iban, 0, 4);
+	$moved =~ s/([A-Z])/ord($1) - 55/ge;
+	my $rest = 0;
+	$rest = ($rest * 10 + $_) % 97 for split //, $moved;
+	return $rest == 1;
+}
+
+sub luhn_ok {
+	my ($sum, $double) = (0, 0);
+	for my $d (reverse split //, $_[0]) {
+		my $v = $double ? $d * 2 : $d;
+		$sum += $v > 9 ? $v - 9 : $v;
+		$double = !$double;
+	}
+	return $sum % 10 == 0;
+}
+
+sub ahv_ok {
+	my @d = split //, $_[0];
+	my $sum = 0;
+	$sum += $d[$_] * ($_ % 2 ? 3 : 1) for 0 .. 11;
+	return (10 - $sum % 10) % 10 == $d[12];
+}
+
+sub harmless_mail {
+	my ($mail, $identity) = @_;
+	return 1 if $mail =~ /^(?:git|no-?reply|donotreply)\@|^support\@github\.com$|\@users\.noreply\.github\.com$/i;
+	return 1 if $mail =~ /[\@.]example\.(?:com|org|net|edu)$|\.(?:example|test|invalid)$/i;
+	return 0 if $identity;    # git itself invents addresses with the name of the computer
+	return 1 if $mail =~ /\.(?:localhost|local|internal)$/i;
+	return 1 if $mail =~ /\@\d+\.\d+\.\d+/;    # package@1.2.3-beta.one
+	return $mail !~ /\.$COMMON_TLD$NOT_A_TLD/ if $mail =~ $NOT_A_TLD;
+	return 0;
+}
+
+sub find_mails {
+	my ($where, $line, $text) = @_;
+	while ($text =~ /\@(?=((?:[A-Za-z0-9\x80-\xff][A-Za-z0-9\-\x80-\xff]{0,62}\.){1,8}([A-Za-z]{2,24}))(.?))/g) {
+		my ($domain, $tld, $next) = ($1, $2, $3);
+		my $at = $-[0];
+		my $from = $at > 64 ? $at - 64 : 0;
+		my ($local) = substr($text, $from, $at - $from) =~ /([A-Za-z0-9][\w.%+\-]*)$/ or next;
+		next if $next =~ /[\w(]/ && $tld !~ /^$COMMON_TLD$/;    # q@k.transpose(1)
+		my $mail = "$local\@$domain";
+		report($where, $line, 'email address', $mail) unless harmless_mail($mail);
+	}
+}
+
+# Has letters and digits and looks random.
+sub random_text { return $_[0] !~ /\s/ && $_[0] =~ /\d/ && $_[0] =~ /[A-Za-z]/ && entropy($_[0]) >= $_[1] }
+
+sub looks_like_code {
+	my ($raw) = @_;
+	return 1 if $raw =~ m{^[a-z]+://}i || $raw =~ /[(){}<>\[\]]/;
+	return 1 if $raw =~ /^[A-Za-z_]\w*(?:(?:\.|::|->)[A-Za-z_]\w*)+$/    # settings.token2, but not a key with dots
+		&& !grep { length($_) >= 16 && /\d/ && /[a-z]/ && /[A-Z]/ } split /\W+/, $raw;
+	return 1 if $raw =~ m{^\.{0,2}/|^[\w.\-]+/} && !(length($raw) >= 24 && $raw =~ /[a-z]/ && $raw =~ /[A-Z]/ && entropy($raw) >= 4);
+	return 0;
+}
+
+sub find_secrets {
+	my ($where, $line, $text) = @_;
+	$text =~ s/\\(["'`])/$1/g;    # JSON inside a string
+
+	while ($text =~ /$SECRET_NAME/g) {
+		my ($start, $end) = ($-[0], $+[0]);
+		my $from = $start > 40 ? $start - 40 : 0;
+		my ($before) = substr($text, $from, $start - $from) =~ /([\w.\-]*)$/;
+		my $rest = substr($text, $end, 400);
+		$rest =~ s/^([\w\-]{0,40})// or next;
+		my $name = $before . substr($text, $start, $end - $start) . $1;
+		next if $name =~ $ONLY_ABOUT;
+		my $is_password = $name =~ $PASSWORD;
+
+		# "value" after = : => := or a comma, also with a type in between, as in  let token: &str = "value"
+		if ($rest =~ /^["'`]?[\])]?\s{0,20}(?::\s{0,5}[&'\w<>\[\]|? ]{1,40}=|=>|[:=]=?|(,))\s{0,20}(?:[A-Za-z]{1,2})?(["'`])((?:(?!\2).){6,300})\2/) {
+			my ($comma, $raw) = ($1, $3);
+			next if $raw =~ $PLACEHOLDER;
+			my $weak = $is_password && !$comma && $raw !~ /\s/ && $raw =~ /[A-Za-z]/ && $raw =~ /\d|[!?\$%&#+](?=.)/
+				&& $raw !~ m{[/(){}<>\[\];=]|^[a-z]+(?:[-_.][a-z0-9]+)+$};
+			report($where, $line, 'password or key', $raw) if $weak || random_text($raw, 3) && !looks_like_code($raw);
+		}
+		# value without quotes: .env, YAML, command lines, connection strings
+		elsif ($rest =~ /^(["']?\s{0,20}[:=]\s{0,20})([^\s"'`,;&]{6,300})(.{0,40})/) {
+			my ($sign, $raw, $next) = ($1, $2, $3);
+			next if $raw =~ $PLACEHOLDER || looks_like_code($raw) || $raw =~ /[:|]$/;
+			next if $raw =~ /=$/ && $raw !~ m{^[A-Za-z0-9+/_\-]{16,}={1,2}$};
+			next if $sign =~ /\s=|=\s/ && $next !~ /^\s*(?:#|$)/;    # more code after it
+			report($where, $line, 'password or key', $raw) if random_text($raw, $is_password ? 2.5 : 2.75) && (length($raw) >= 8 || $is_password);
+		}
+		elsif ($rest =~ m{^>([^<>\s]{6,300})</}) {
+			my $raw = $1;
+			report($where, $line, 'password or key', $raw) if $raw !~ $PLACEHOLDER && random_text($raw, 2.5);
+		}
+	}
+	while ($text =~ m{\b(?:Bearer|Basic)\s{1,5}([\w.\-+/=]{16,300})}gi) {
+		my $raw = $1;
+		report($where, $line, 'password or key', $raw) if $raw !~ $PLACEHOLDER && random_text($raw, 3) && !looks_like_code($raw);
+	}
+}
+
+sub find_phones {
+	my ($where, $line, $text) = @_;
+	while ($text =~ m{(?<![\w.+\-/])(\+|00)(?=($COUNTRY[\d ./()\-]{5,22}))}g) {
+		my ($sign, $raw, $end) = ($1, $2, $+[1]);
+		$raw =~ s/\D+$//;
+		next if $raw =~ m{^\d+\.\d+(?:$|[ /]+-?\d+\.\d)};    # +1.2345678 or +47.3769 8.5417
+		$raw =~ s/ [\-+.].*| {2}.*//;                       # a list of numbers: +10 -20
+		$raw =~ s/\D+$//;
+		my $digits = '';
+		while ($raw ne '') {
+			($digits = $raw) =~ s/\D//g;
+			last if length($digits) <= 15 && substr($text, $end + length $raw, 1) !~ /\w/;
+			$raw =~ s/\D+\d+$// or $raw = '';    # more numbers after it, such as a postal code
+		}
+		next if $raw eq '' || length($digits) < ($raw =~ /\D/ ? 8 : 9);
+		next if $sign eq '00' && ("00$raw" =~ /^\d{4}(?: \d{2,4})+$/ && "00$raw" =~ /^(?:\d{4} )+\d{4}$/ || $digits !~ /^(?:4[1345678]|3[1-49]|35[1-8]|42[013]|90|1)/);
+		next if $digits =~ /^1?555|^1\d{3}555|^(\d)\1+$/;
+		report($where, $line, 'phone number', "$sign$raw");
+	}
+	# Swiss numbers without a country code, with or without spaces and brackets
+	while ($text =~ m{(?<![\w.+\-/])(\(?0[2-9]\d\)?[ /.\-]{1,3}\d{3}[ .\-]?\d{2}[ .\-]?\d{2}|0(?:2[1-7]|3[1-4]|4[134]|5[1-8]|6[12]|7[15-9]|81|91)\d{7})(?![\w\-]|\.\d)}g) {
+		report($where, $line, 'phone number', $1);
+	}
+}
+
+sub scan_line {
+	my ($where, $line, $text) = @_;
+	$text =~ tr/\0//d;    # .gitattributes can make git show two bytes per letter as text
+	if ($text =~ /\r./) { scan_line($where, $line, $_) for split /\r/, $text; return }
+	return if $text eq '';
+
+	find_keys($where, $line, $text);
+	find_words($where, $line, $text, 3);
+	find_mails($where, $line, $text) if index($text, '@') >= 0;
+	find_homes($where, $line, $text) if $text =~ /home|users/i;
+	find_secrets($where, $line, $text) if $text =~ /pass|pwd|secret|token|key|credential|auth|bearer|kennwort/i;
+
+	while ($text =~ m{://([^\s/:@"'`<>]{0,200}):([^\s/@"'`<>]{3,200})@}g) {
+		my $raw = $2;
+		next if $raw =~ $PLACEHOLDER || $raw =~ /^(?:pass|password|passwd|secret|token)$/i;
+		report($where, $line, 'password in an address', $raw);
+	}
+
+	return unless $text =~ /\d\d/;
+
+	report($where, $line, 'location', 'location') if $text =~ /GPSL(?:atitude|ongitude)(?!Ref)[>="'\s:]{1,10}\d/;
+	find_phones($where, $line, $text);
+
+	while ($text =~ /(?<![A-Za-z0-9])([A-Za-z]{2}\d{2}(?:[A-Za-z0-9]{11,30}(?![A-Za-z0-9])|(?:[ \-][A-Za-z0-9]{4}){2,7}(?:[ \-][A-Za-z0-9]{1,4}(?![A-Za-z0-9]))?))/g) {
+		my $found = $1;
+		(my $iban = uc $found) =~ s/[ \-]//g;
+		my $length = $IBAN{ substr($iban, 0, 2) } or next;
+		next if length($iban) < $length || length($iban) > $length && $found !~ /[ \-]/;
+		$iban = substr($iban, 0, $length);
+		report($where, $line, 'bank account (IBAN)', $iban, hide => [$found]) if iban_ok($iban);
+	}
+
+	while ($text =~ /(?<![\w.\-])(\d{4}([ -]?)\d{4}\2\d{4}\2\d{4}|3[47]\d{2}([ -]?)\d{6}\3\d{5})(?![\w\-]|\.\d)/g) {
+		my $found = $1;
+		(my $card = $found) =~ s/\D//g;
+		next unless $card =~ /^(?:4|5[1-5]|2[2-7]|3[47]|6011|65)/ && luhn_ok($card);
+		next if $card =~ /^(?:4242){4}$|^4111111111111111$|^(\d)\1+$/;
+		report($where, $line, 'card number', $card, hide => [$found]);
+	}
+
+	while ($text =~ /(?<!\d)(756[. \-]?\d{4}[. \-]?\d{4}[. \-]?\d{2})(?!\d)/g) {
+		my $found = $1;
+		(my $ahv = $found) =~ s/\D//g;
+		next if $ahv eq '7561234567897' || !ahv_ok($ahv);
+		report($where, $line, 'Swiss social security number', $ahv, hide => [$found]);
+	}
+}
+
+# Location of a photo or video. The metadata of JPEG, PNG, WebP and HEIC all contain a small TIFF file.
+sub has_location {
+	my ($data) = @_;
+	return 1 if $data =~ /GPSLatitude[>="'\s]{1,10}\d/;
+	return 1 if $data =~ /[+\-]\d{2}\.\d{3,8}[+\-]\d{3}\.\d{3,8}/;    # videos: +47.3769+008.5417/
+	while ($data =~ /(II\*\0|MM\0\*)/g) {
+		my $start = $-[0];
+		my ($u16, $u32) = $1 =~ /^I/ ? ('v', 'V') : ('n', 'N');
+		my $tags = sub {
+			my ($at) = @_;
+			my %tag;
+			return \%tag if $at < 8 || $start + $at + 2 > length $data;
+			my $count = unpack $u16, substr($data, $start + $at, 2);
+			return \%tag if $count == 0 || $count > 500;
+			for my $i (0 .. $count - 1) {
+				my $entry = substr($data, $start + $at + 2 + 12 * $i, 12);
+				last if length($entry) < 12;
+				$tag{ unpack $u16, $entry } = unpack $u32, substr($entry, 8, 4);
+			}
+			return \%tag;
+		};
+		next if $start + 8 > length $data;
+		my $gps = $tags->(unpack $u32, substr($data, $start + 4, 4))->{0x8825} or next;
+		my $inside = $tags->($gps);
+		return 1 if exists $inside->{2} && exists $inside->{4};
+	}
+	return 0;
+}
+
+sub scan_blob {
+	my ($path, $id) = @_;
+	my $data = blob($id);
+	if (!defined $data) { $unread{$path} = 1; return }
+
+	if ($data =~ /^(?:\xFF\xFE|\xFE\xFF)/) {
+		my $copy = $data;
+		my $text = eval { Encode::decode('UTF-16', $copy, Encode::FB_CROAK) };
+		$data = Encode::encode('UTF-8', $text) if defined $text;
+	}
+	$pictures{$path} = 1 if $path =~ $PICTURE;
+	$unread{$path}   = 1 if $path =~ $UNREADABLE;
+
+	my $nul = $data =~ tr/\0//;
+	my $odd = $data =~ tr/\x01-\x08\x0b\x0c\x0e-\x1f\x7f//;
+	if ($odd * 100 <= length $data) {
+		# Text. Many zero bytes mean two bytes per letter, single ones are separators.
+		(my $parts = $data) =~ tr/\0/\n/;
+		my @texts = ($parts);
+		if ($nul * 3 > length $data) { (my $plain = $data) =~ tr/\0//d; unshift @texts, $plain }
+		for my $text (@texts) {
+			my $line = 0;
+			scan_line($path, ++$line, $_) for split /\r?\n|\r/, $text;
+		}
+		return;
+	}
+
+	report($path, 0, 'database', 'database') if $data =~ /^SQLite format 3\0/;
+	report($path, 0, 'photo or video with its location', 'location') if has_location($data);
+	(my $parts = $data) =~ tr/\0/\n/;
+	(my $plain = $data) =~ tr/\0//d;    # finds text with two bytes per letter
+	for my $text ($nul ? ($parts, $plain) : $data) {
+		find_keys($path, 0, $text);
+		find_homes($path, 0, $text);
+		find_words($path, 0, $text, 5);
+	}
+}
+
+sub scan_name {
+	my ($path) = @_;
+	report($path, 0, 'risky file', $path, hint => 'files like this usually contain private data') if $path =~ $RISKY_FILE;
+	scan_line($path, 0, $path);
+}
+
+sub scan_identity {
+	my ($where, $name, $mail) = @_;
+	my $own = $CI ? '' : git_config('private-data.publicEmail');
+	if ($mail ne '' && !harmless_mail($mail, 1) && lc $own ne lc $mail) {
+		report($where, 0, 'email address', $mail, identity => 1);
+	}
+	scan_line($where, 0, $name) unless $own ne '' && lc $own eq lc $name;
+}
+
+my %config;
+sub git_config {
+	my ($key) = @_;
+	if (!exists $config{$key}) {
+		open(my $fh, '-|', 'git', 'config', '--get', $key) or stop("git does not start: $!");
+		my $value = <$fh>;
+		close $fh;
+		$value = '' unless defined $value;
+		$value =~ s/\s+$//;
+		$config{$key} = $value;
+	}
+	return $config{$key};
+}
+
+sub scan_message {
+	my ($where, $message) = @_;
+	my $line = 0;
+	for my $text (split /\n/, $message) {
+		$line++;
+		if ($text =~ /^[A-Za-z\-]+-by:\s*(.*?)\s*<([^<>\s]+)>\s*$/i) { scan_identity("$where", $1, $2) }
+		else                                                          { scan_line($where, $line, $text) }
+	}
+}
+
+# git puts names with special characters in quotes
+sub unquote {
+	my ($name) = @_;
+	return $name unless $name =~ s/^"(.*)"$/$1/s;
+	my %c = (n => "\n", t => "\t", r => "\r", a => "\a", b => "\b", f => "\f", v => "\x0b", '"' => '"', '\\' => '\\');
+	$name =~ s/\\([0-7]{3}|.)/length $1 == 3 ? chr oct $1 : $c{$1}/ge;
+	return $name;
+}
+
+sub scan_commits {
+	my @range = @_;
+
+	my $log = git_out('log', '--no-patch', '-z', '--no-color', '--format=%H%x01%an%x01%ae%x01%cn%x01%ce%x01%B', @range);
+	for my $entry (split /\0/, $log) {
+		my ($id, $an, $ae, $cn, $ce, $message) = split /\x01/, $entry, 6;
+		next unless defined $message;
+		$commit = substr($id, 0, 9);
+		scan_identity('commit author',    $an, $ae);
+		scan_identity('commit committer', $cn, $ce);
+		scan_message('commit message', $message);
+	}
+
+	# Only new lines. For a merge (-c), lines that no parent has.
+	my @args = ('log', '-p', '-c', '--root', '--full-index', '-U0', '--inter-hunk-context=0', '--no-color', '--no-ext-diff',
+		'--no-textconv', '--no-renames', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/', '--format=%x01%H', @range);
+	my $fh = git_open(@args);
+	my ($path, $blob, $parents, $line, $in_hunk) = ('', '', 1, 0, 0);
+	my %done;
+	while (my $text = <$fh>) {
+		$text =~ s/\n$//;
+		if ($text =~ /^\x01($HEX)$/) { $commit = substr($1, 0, 9); $in_hunk = 0; next }
+		if ($in_hunk && $text =~ /^[ +\-\\]/) {
+			my $mark = substr($text, 0, $parents);
+			next if $mark =~ /\\/;
+			next if $mark =~ /-/;
+			scan_line($path, $line, do { my $t = substr($text, $parents); $t =~ s/\r$//; $t }) if $mark eq '+' x $parents;
+			$line++;
+			next;
+		}
+		if ($text =~ /^(\@\@+) .*?\+(\d+)(?:,\d+)? \1/) { $in_hunk = 1; $parents = length($1) - 1; $line = $2; next }
+		$in_hunk = 0;
+		if ($text =~ /^diff --git (.*)$/) {
+			# without renames both halves are the same path
+			my $both = $1;
+			$path = unquote(substr($both, (length($both) + 1) / 2));
+			$path =~ s{^b/}{};
+			$blob = '';
+		}
+		elsif ($text =~ /^diff --(?:cc|combined) (.*)$/) { $path = unquote($1); $blob = '' }
+		elsif ($text =~ /^index [0-9a-f,]+\.\.($HEX)/)    { $blob = $1 }
+		elsif ($text =~ /^new file mode/)                 { scan_name($path) }
+		elsif ($text =~ /^Binary files /) {
+			stop("cannot find the content of $path") if $blob eq '';
+			next if $blob =~ /^0+$/ || $done{"$blob $path"}++;
+			scan_blob($path, $blob);
+		}
+	}
+	git_close($fh, @args);
+	$commit = '';
+}
+
+# ---------------------------------------------------------------- what is pushed
+
+# What the other side has already. It is asked directly, because the copy in refs/remotes can be old or belong
+# to another address. If it does not answer, everything is checked.
+sub remote_commits {
+	my ($url) = @_;
+	return [] if !defined $url || $url eq '' || $url =~ /^-/;
+	my (@there, %twice, @have);
+	open(my $fh, '-|', 'git', 'ls-remote', '--heads', '--tags', $url) or stop("git does not start: $!");
+	while (<$fh>) { push @there, $1 if /^($HEX)\t/ && !$twice{$1}++ }    # branches come first
+	close $fh;
+	my $pid = IPC::Open2::open2(my $out, my $in, 'git', '--no-replace-objects', 'cat-file', '--batch-check');
+	for my $id (@there) {
+		last if @have >= 500;    # Windows has a limit for the length of a command
+		print {$in} "$id\n";
+		$in->flush;
+		my $kind = <$out>;
+		stop('git does not answer') unless defined $kind;
+		push @have, $id if $kind =~ /^$HEX (?:commit|tag) /;
+	}
+	close $in;
+	waitpid $pid, 0;
+	return \@have;
+}
+
+sub scan_push {
+	my ($url) = @_;
+	my ($known, $lines) = (undef, 0);
+	while (my $ref = <STDIN>) {
+		next if $ref =~ /^\s*$/;
+		$lines++;
+		my ($new, $target, $old) = $ref =~ /^.* ($HEX) (\S+) ($HEX)$/ or stop('git sent a line that the check does not understand');
+		next if $new =~ /^0+$/;    # deletes a branch
+		$known ||= remote_commits($url);
+		my $type = git_out('cat-file', '-t', $new);
+		$type =~ s/\s+$//;
+		my $tag = '';
+		while ($type eq 'tag') {
+			$tag .= ' ' . $new;
+			my $body = git_out('cat-file', 'tag', $new);
+			($new)  = $body =~ /^object ($HEX)$/m or stop('cannot read a tag');
+			($type) = $body =~ /^type (\w+)$/m;
+		}
+		stop("$target is not a commit") unless $type eq 'commit';
+		load_allow($new);
+		for my $id (split ' ', $tag) {
+			my ($head, $message) = split /\n\n/, git_out('cat-file', 'tag', $id), 2;
+			scan_identity('tag author', $1, $2) if $head =~ /^tagger (.*?) ?<([^<>]*)>/m;
+			scan_message('tag message', $message) if defined $message;
+		}
+		(my $short = $target) =~ s{^refs/(?:heads|tags)/}{};
+		scan_line('name of the branch or tag', 0, $short);
+		my @not = @$known;
+		push @not, $old if $old !~ /^0+$/ && git_ok('cat-file', '-e', "$old^{commit}");
+		scan_commits($new, @not ? ('--not', @not) : ());
+	}
+	print STDERR "private data check: git named nothing to push, so nothing was checked.\n" unless $lines;
+}
+
+sub scan_all {
+	load_allow('HEAD');
+	for my $entry (split /\0/, git_out('ls-tree', '-r', '-z', '--full-tree', 'HEAD')) {
+		my ($type, $id, $path) = $entry =~ /^\d+ (\w+) ($HEX)\t(.*)$/s or stop('cannot read the list of files');
+		next unless $type eq 'blob';
+		scan_name($path);
+		scan_blob($path, $id);
+	}
+}
+
+load_words() unless $CI;
+my $mode = @ARGV ? $ARGV[0] : '';
+if ($mode eq '--all') { scan_all() }
+elsif ($mode eq '--range') {
+	my (undef, $base, $head) = @ARGV;
+	stop('--range needs two commits') unless defined $head;
+	load_allow($head);
+	scan_commits($head, $base =~ /^0*$/ ? () : ('--not', $base));
+}
+else { scan_push($ARGV[1]) }
+
+# ---------------------------------------------------------------- result
+
+my $MOST = 50;
+my @hidden = grep { length > 2 } sort { length $b <=> length $a } keys %raw;
+
+sub show_all {
+	my ($level, @entries) = @_;
+	my $more = @entries - $MOST;
+	show($_, $level) for $more > 0 ? @entries[0 .. $MOST - 1] : @entries;
+	print STDERR "  and $more more\n" if $more > 0;
+}
+
+sub hide {
+	my ($text) = @_;
+	for my $raw (@hidden) { $text =~ s/\Q$raw\E/***/g if index($text, $raw) >= 0 }
+	$text =~ s/[\x00-\x1f\x7f]/?/g;
+	$text =~ s/::/: :/g;    # GitHub Actions takes lines with :: as orders
+	return $text;
+}
+
+sub show {
+	my ($entry, $level) = @_;
+	my $place = hide($entry->{where});
+	$place .= ":$entry->{line}" if $entry->{line};
+	$place .= " (commit $entry->{commit})" if $entry->{commit};
+	my $hint = $entry->{hint} ? " ($entry->{hint})" : '';
+	print STDERR "  $place\n      $entry->{kind}$hint\n";
+	$place =~ s/%/%25/g;
+	print "::$level title=Private data::$place - $entry->{kind}\n" if $CI;
+}
+
+if (%pictures) {
+	my $n = keys %pictures;
+	print STDERR "private data check: it cannot see what is in pictures, sound and video. Please look at them yourself ($n new).\n";
+}
+if (%unread) {
+	my @names = sort keys %unread;
+	my $more = @names - $MOST;
+	splice @names, $MOST if $more > 0;
+	print STDERR 'private data check: not readable, please check yourself: ' . join(', ', map { hide($_) } @names)
+		. ($more > 0 ? " and $more more" : '') . "\n";
+}
+
+print STDERR "private data check: your list of private words is empty, so names are not checked: " . words_file() . "\n" if $no_list;
+print STDERR "private data check: $accepted accepted by $ALLOW_FILE\n" if $accepted;
+
+if (@warned) {
+	print STDERR "\nThese commits show an email address to everyone. That is fine if you want it:\n\n";
+	show_all('warning', @warned);
+}
+exit 0 unless @found;
+
+print STDERR "\nPush stopped: this looks like private data.\n\n";
+show_all('error', @found);
+print STDERR $CI ? <<'CI' : <<"LOCAL";
+
+It is public already. If it is a real key or password, replace it now, because deleting it here does not help.
+Then remove it from the commits of this branch. If it is harmless, add a line to .githooks/private-data-allow.txt.
+CI
+
+Nothing was pushed. Take it out of the commit that added it, a new commit on top is not enough:
+  the last commit      change the file, then git commit --amend
+  an older commit      git rebase -i <commit before it>, or ask for help
+  your email address   git config user.email <id>+<name>\@users.noreply.github.com, then git commit --amend --reset-author
+                       You find that address at https://github.com/settings/emails.
+                       If you want your address to be public: git config private-data.publicEmail <address>
+Harmless? Add a line to $ALLOW_FILE and commit it. The file explains how.
+LOCAL
+exit 1;

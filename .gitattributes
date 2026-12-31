@@ -1,0 +1,2 @@
+# Windows must not change the line ends of the hooks, or sh cannot run them.
+.githooks/* text eol=lf

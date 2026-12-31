@@ -1,0 +1,41 @@
+# The same check as the git hook in .githooks/, for pushes that skipped it. It runs after the push,
+# so it cannot keep anything private: it only makes sure that somebody notices.
+# The original of this file is in https://github.com/BloodApps/BloodApps.github.io
+name: Private data
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  private-data:
+    name: private data and commit format
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Look for private data in the new commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # after a forced push the old state can be missing: then check everything
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=0
+          sh .githooks/pre-push --range "$BASE" "$HEAD"
+      # The title becomes the commit on main. Dependabot writes its own titles.
+      - name: Check the title of the pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: sh .githooks/commit-msg --title "$TITLE"
+      - name: Test the hooks
+        if: hashFiles('.githooks/test.sh') != ''
+        run: sh .githooks/test.sh

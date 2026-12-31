@@ -1,0 +1,11 @@
+# Harmless text that the check in .githooks/pre-push must accept.
+#
+# One Perl pattern per line. It is compared with "path: text", for example
+#   ^docs/setup\.md: hello@
+#   ^test/keys/
+# Commits have the places "commit message", "commit author", "commit committer", "tag message" and "tag author".
+# Keep a pattern as narrow as you can. The check says how many findings this file has let through.
+# Never write private data into this file, it is public.
+
+# the public contact address of BloodApps
+: info@bloodapps\.org$

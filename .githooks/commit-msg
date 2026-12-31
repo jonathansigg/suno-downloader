@@ -1,0 +1,43 @@
+#!/bin/sh
+# Checks that the first line of a commit message follows Conventional Commits 1.0.0.
+# Install it with: sh .githooks/install.sh
+# GitHub Actions uses it for the title of a pull request, which becomes the commit on main: commit-msg --title "<title>"
+if [ "${1:-}" = --title ]; then
+	header=${2:-}
+	[ -n "$header" ] || header='(empty)'
+else
+	# the first line that is not a comment
+	header=$(LC_ALL=C tr -d '\r' < "${1:?usage: commit-msg <file with the message>}" | sed -e '/^#/d' -e '/^[[:space:]]*$/d' | head -n 1)
+fi
+
+case $header in
+	"") exit 0 ;; # git itself refuses an empty message
+	"Merge branch "* | "Merge branches "* | "Merge remote-tracking "* | "Merge commit "* | "Merge tag "* | "Merge pull request "* | "Revert \""* | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;; # written by git
+esac
+
+problem=
+if ! printf '%s\n' "$header" | grep -Eq '^(feat|fix|build|chore|ci|docs|perf|refactor|revert|style|test)(\([^()]+\))?!?: [^[:space:]]'; then
+	problem='it does not start with a type, for example "feat: " or "fix(app): "'
+elif printf '%s\n' "$header" | grep -Eq '[^.]\.$'; then
+	problem='it ends with a period'
+elif [ "$(printf '%s' "$header" | wc -m)" -gt 72 ]; then
+	problem='it is longer than 72 characters'
+fi
+[ -z "$problem" ] && exit 0
+
+cat >&2 <<END
+
+This first line does not follow Conventional Commits: $problem.
+
+  $header
+
+Write it like this: <type>(<part>): <what the change does>
+  feat       a new feature                     docs       documentation only
+  fix        a bug fix                         test       tests only
+  perf       faster or smaller                 build, ci  packaging, dependencies, workflows
+  refactor   no new feature and no fix         style      formatting only
+  revert     takes back an earlier commit      chore      anything else
+The part is optional. A "!" before the colon marks a breaking change.
+https://www.conventionalcommits.org/en/v1.0.0/
+END
+exit 1
