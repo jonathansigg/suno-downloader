@@ -9,3 +9,6 @@
 
 # the public contact address of BloodApps
 : info@bloodapps\.org$
+
+# Grok Build co-author trailer on agent commits
+^commit message: cursoragent@cursor\.com$
