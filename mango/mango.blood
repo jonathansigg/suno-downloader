@@ -1,0 +1,121 @@
+namespace bloodsuno.mango
+
+// Mango: the Suno clip decryption handshake — rights fetch (studio-api
+// POST returning base64 audio key/iv + glt), AES-GCM unwrap of those blobs,
+// and an ISO-BMFF ftyp sanity check on the decrypted head. The CTR itself
+// lives in mango/aes.blood as [[decrypt_ctr]].
+//
+// Wire format (matches the proven docs/reference/mango-decrypt.mjs recipe):
+//   POST https://studio-api.prod.suno.com/api/mango/rights
+//   {"content_params":{"content_id":"<clip>","content_type":"clip"},"version":"1.0.0"}
+// with a browser UA and Origin: https://suno.com, anonymous. Response:
+//   {"key":"<b64>","iv":"<b64>","glt":"<str>"}
+// Each blob is nonce(12) || ciphertext || tag(16), AES-GCM with
+// key = SHA-256(glt) and AAD = the clip id ASCII. The unwrapped iv is the
+// initial 128-bit AES-CTR counter for [[decrypt_ctr]].
+
+/// Rights endpoint URL.
+priv const MANGO_RIGHTS_URL: str = "https://studio-api.prod.suno.com/api/mango/rights"
+
+/// Browser user agent, so the endpoint answers like it does for the web player.
+priv const MANGO_UA: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+
+/// Origin header sent with the rights request.
+priv const MANGO_ORIGIN: str = "https://suno.com"
+
+/// Anything that can go wrong in the Mango pipeline.
+pub enum MangoError {
+    /// The rights request could not be built, sent, or its response decoded.
+    Request { detail: str },
+    /// A base64 field from the rights response did not decode.
+    BadBase64 { which: str },
+    /// An AES-GCM blob had the wrong shape, a bad tag, or the wrong plaintext length.
+    BadUnwrap { which: str },
+    /// The rights response decoded but carried an empty field.
+    BadRights { detail: str },
+}
+
+/// The Mango rights payload for one clip: base64 audio key, base64 audio iv
+/// (the initial AES-CTR counter), and the glt string that keys the GCM unwrap.
+@derive(std.Json)
+pub struct MangoRights {
+    pub key: str,
+    pub iv: str,
+    pub glt: str,
+}
+
+/// `content_params` of the rights request body.
+@derive(std.Json)
+struct ContentParams {
+    content_id: str,
+    content_type: str,
+}
+
+/// Rights request body; field names map straight to the wire JSON.
+@derive(std.Json)
+struct RightsRequest {
+    content_params: ContentParams,
+    version: str,
+}
+
+/// POSTs the Mango rights request for `content_id` and returns the decoded
+/// `{key, iv, glt}`. Anonymous, browser UA + Origin; `version` defaults to
+/// `"1.0.0"`. The `Client` comes from the effect environment (a live
+/// `http.Client.Host` in production, `Client.Stub` in tests).
+pub fn rights(content_id: str, version: str = "1.0.0") -> MangoRights needs { http.Client } fails { MangoError } {
+    let params = ContentParams { content_id: content_id.clone(), content_type: "clip" }
+    let body = RightsRequest { content_params: params, version: version.clone() }
+    let req = try {
+        http.ClientRequest.post(MANGO_RIGHTS_URL)
+            .with_header("User-Agent", MANGO_UA)?
+            .with_header("Origin", MANGO_ORIGIN)?
+            .with_json(body)
+    } catch { _ => fail MangoError.Request { detail: "request build" } }
+    let resp = try { http.Client.execute(req)?.filter_status_ok()? } catch { _ => fail MangoError.Request { detail: "request failed" } }
+    let r: MangoRights = try { resp.json()? } catch { _ => fail MangoError.Request { detail: "response decode" } }
+    if r.key.len() == 0u64 || r.iv.len() == 0u64 || r.glt.len() == 0u64 {
+        fail MangoError.BadRights { detail: "empty field" }
+    }
+    r
+}
+
+/// Unwraps the Mango key/iv blobs: each is nonce(12) || ciphertext || tag(16)
+/// under AES-GCM keyed by SHA-256(`glt`) with the clip `content_id` as AAD,
+/// yielding the 16-byte audio key and the 16-byte audio iv (initial CTR
+/// counter). Returns `(audio_key, audio_iv)`.
+pub fn unwrap(rights: MangoRights, content_id: str) -> ([u8; 16], [u8; 16]) fails { MangoError } {
+    let key_bytes: Vec<u8> = try { std.enc.base64_decode_vec(rights.key, .Standard)? } catch { _ => fail MangoError.BadBase64 { which: "key" } }
+    let iv_bytes: Vec<u8> = try { std.enc.base64_decode_vec(rights.iv, .Standard)? } catch { _ => fail MangoError.BadBase64 { which: "iv" } }
+    if key_bytes.len() < 28u64 { fail MangoError.BadUnwrap { which: "key length" } }
+    if iv_bytes.len() < 28u64 { fail MangoError.BadUnwrap { which: "iv length" } }
+    let gcm_key: [u8; 32] = std.crypto.sha256(std.text.into_bytes(rights.glt.clone()))
+    let aad: std.bytes.Bytes = std.text.into_bytes(content_id.clone())
+    let audio_key: [u8; 16] = unwrap_gcm16(gcm_key, aad, key_bytes, "key")?
+    let audio_iv: [u8; 16] = unwrap_gcm16(gcm_key, aad, iv_bytes, "iv")?
+    (audio_key, audio_iv)
+}
+
+/// Opens `blob` (nonce(12) || ct || tag) under `gcm_key` with `aad` and
+/// requires exactly 16 bytes of plaintext, labelled `which` in errors.
+priv fn unwrap_gcm16(gcm_key: [u8; 32], aad: [u8], blob: [u8], which: str) -> [u8; 16] fails { MangoError } {
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(gcm_key, blob[0..12], aad, blob[12..], mut plain)? } catch { _ => fail MangoError.BadUnwrap { which: which.clone() } }
+    if plain.len() != 16u64 { fail MangoError.BadUnwrap { which: "$which length" } }
+    let pv: [u8] = plain.view_of()
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = pv[i] }
+    out
+}
+
+/// Sanity check on the first bytes of a decrypted track: an ISO-BMFF file
+/// starts with a 4-byte big-endian box size (>= 8, so at least size + brand)
+/// followed by the `ftyp` brand. Returns false for short, tiny-size, or
+/// non-ftyp heads — cheap insurance that CTR decryption actually worked.
+pub fn verify_ftyp(head: [u8]) -> bool {
+    head.len() > 12u64
+        && std.bytes.load_u32_be(head, 0) >= 8u32
+        && head[4] == b"ftyp"[0]
+        && head[5] == b"ftyp"[1]
+        && head[6] == b"ftyp"[2]
+        && head[7] == b"ftyp"[3]
+}

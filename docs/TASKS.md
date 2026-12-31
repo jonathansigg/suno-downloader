@@ -15,7 +15,7 @@ BloodSuno lives only in this private repo. The BloodApps repositories (`pkg/http
 
 Threads follow the project workflow: one implementer thread per task (sonnet), one review thread (opus) for T1, T3, T4, T6; T2 and T5 are checked inline.
 
-**Status (Dec 2026):** T1 done — branch `t1-scaffold`, commit `6baf47b`; see its section for the forced decisions. T2 done — `tls.Unaudited`; see its section. T3 done — branch `t3-suno-extraction`, commit `0890b5f`; see its section. T4–T6 queued.
+**Status (Dec 2026):** T1 done — branch `t1-scaffold`, commit `6baf47b`; see its section for the forced decisions. T2 done — `tls.Unaudited`; see its section. T3 done — branch `t3-suno-extraction`, commit `0890b5f`; see its section. T6 done — Mango unwrap + pure-Blood AES-CTR; see its section. T4 done — `download_suno_track` stdio server; see its section. T5 done — live download of `183aa807-9fb6-410c-b0e9-0ea945232950`; see its section.
 
 ---
 
@@ -105,6 +105,13 @@ Subtasks: tool schema and decode · download flow with stub · mango/decrypt wir
 
 Subagent brief: blood skill, `docs/PLAN.md` (Mango section), `pkg/mcp` README (minimal server example), `pkg/http` README, T3's module, T6's module.
 
+**Done** — `download.blood` + `main.blood` on the working tree (`blood test` stub coverage, stdio `initialize`/`tools/list` by hand). Forced decisions:
+
+- `http.Client.Host` is provided in `main`; on toolchain 0.0.25 TLS is baked into `pkg/http`, so `tls.Unaudited` is not a separate provide (and that seam is 0.0.27+). Caps gained `.Env` so `$HOME` can resolve the default `~/Music/Suno`.
+- Audio GET uses `execute_with_redirects` and a 96 MiB cap. Bytes without `ftyp` at offset 4 go through `mango.rights` → `unwrap` → `decrypt_ctr` → `ftyp` re-check.
+- `wav`/`mp3` write a hidden `.bloodsuno-<id>.m4a` beside the destination, run `ffmpeg` (`pcm_s16le` 44.1 kHz / `libmp3lame -q:a 2`), then delete the temp. Missing `ffmpeg` is a named tool error.
+- Stub tests cover success, bad URL, missing media, cap hit, collision suffix, encrypted decrypt, decrypt failure on garbage rights, bad `format`, and a missing cover URL.
+
 ## T5 — Live end-to-end check and release notes
 
 - Real run: `download_suno_track` on `https://suno.com/song/183aa807-9fb6-410c-b0e9-0ea945232950` into a temp dir; both files exist, m4a plays (`ffprobe`: duration matches the page — 213.9 s), jpeg opens, names are `<handle> - <title>`.
@@ -114,6 +121,15 @@ Subagent brief: blood skill, `docs/PLAN.md` (Mango section), `pkg/mcp` README (m
 - Acceptance: the runs done by hand, results named in the PR.
 
 Subagent brief: none (inline check with the maintainer's go).
+
+**Done** — live MCP runs against `https://suno.com/song/183aa807-9fb6-410c-b0e9-0ea945232950` (title `Brighter Flicker Free Day`, handle `apocalypticscreamo330`):
+
+- Temp-dir `m4a` + `.jpeg`: files named `apocalypticscreamo330 - Brighter Flicker Free Day.{m4a,jpeg}`; `ffprobe` duration `213.889` s; JPEG 1024×1024, magic `FFD8FF`, EOI `FFD9`.
+- `format: "wav"` → `213.894` s; `format: "mp3"` → `213.894` s.
+- Second `m4a` into the same dir wrote `…-2.m4a` (no overwrite).
+- Default dir (omit `dir`): files under `~/Music/Suno`.
+- Bad URL `https://example.com/song/x` returned tool error `bad song URL: …`. A missing clip UUID returned tool error `song page: HTTP 404`. A stub decrypt with garbage mango rights fails with a named decrypt error.
+- README set-up (`blood pkg fetch`, `blood build -o bloodsuno`) matches the commands used; CHANGELOG Unreleased lists the tool, Mango decrypt, and optional `ffmpeg` formats.
 
 ## T6 — Mango decryption (rights, unwrap, AES-CTR)
 
@@ -134,6 +150,8 @@ The crypto module behind encrypted `media_urls` (plan: "Audio decryption — Sun
 Subtasks: rights fetch + stub test · unwrap with public GCM · AES-CTR path decision and implementation · ftyp verify and wiring contract for T4.
 
 Subagent brief: blood skill, `docs/PLAN.md` (Mango section, risk 2), `docs/guide/ffi.md` + `std/crypto/aes_gcm.blood` public API (intrinsic probe), NIST SP 800-38A vectors, `docs/reference/mango-decrypt.mjs`.
+
+**Done** — `mango/` module. Path chosen: **pure-Blood AES-128-CTR** (option 2). `try_crypto_aes_ctr_xor` is GCM `inc32` and the VM declines a rebind from this package. `unwrap` takes a `MangoRights` struct plus the clip id (lint: four consecutive `str`s were swappable). AES round keys are indexed as `16 * round`, not `4 * round`. `blood test -k mango` is offline; the live clip `5753eb86-739e-46a7-9cd7-3fc1a51d6e15` decrypted to a playable m4a, `ffprobe` 329.52 s, matching the Node reference byte-for-byte (sha256 `7194dcabbd11e1225cbebf6f1b66f1c9bdf43d621c724a4f83007295adb7adba`).
 
 ---
 

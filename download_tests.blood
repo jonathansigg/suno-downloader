@@ -1,0 +1,187 @@
+/// Offline stub-client tests for [[download.blood]]: success, encrypted decrypt, bad URL,
+/// missing media, cap hit, collision suffix, and a bad `format` value.
+namespace bloodsuno
+
+priv const DL_SONG_ID: str = "5753eb86-739e-46a7-9cd7-3fc1a51d6e15"
+priv const DL_SONG_URL: str = "https://suno.com/song/5753eb86-739e-46a7-9cd7-3fc1a51d6e15"
+priv const DL_AUDIO_PATH: str = "/1/clip/5753eb86-739e-46a7-9cd7-3fc1a51d6e15.m4a"
+priv const DL_COVER_PATH: str = "/image_large_5753eb86-739e-46a7-9cd7-3fc1a51d6e15.jpeg"
+priv const DL_STEM: str = "arcana91 - Peace in My Head - AG"
+
+priv fn plain_m4a() -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec("0000001c6674797069736f6d0000020069736f6d00000000")?
+}
+
+priv fn jpeg_bytes() -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec("ffd8ffe000104a46494600010100000100010000ffd9")?
+}
+
+priv fn seal_blob(gcm_key: [u8; 32], aad: [u8], plain: [u8], salt: u64) -> str fails { std.crypto.AeadError } {
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12u64 { nonce[i] = ((i * 13 + salt) & 0xff).to_u8() }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..12u64 { buf.push_byte(nonce[i]) }
+    std.crypto.aes_gcm_seal(gcm_key, nonce, aad, plain, mut buf)?
+    std.enc.base64_str(buf.view_of(), .Standard)
+}
+
+priv fn download_error_of(args: DownloadArgs) -> Option<DownloadError> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match try download_track(args) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "download rejects a bad song URL" {
+    provide { http.Client.Stub(.empty()), std.sys.Host } {
+        let err = download_error_of(DownloadArgs { url: "https://example.com/song/x" })
+        assert err is .Some(.BadUrl { .. })
+    }
+}
+
+test "download fails clearly when the page has no media_urls" {
+    provide { http.Client.Stub(.empty()), std.sys.Host } {
+        http.ClientStubCtrl.on_get("/song/$DL_SONG_ID", 200, "no anchors here")
+        let td = std.r#test.TempDir.with_prefix("bloodsuno-dl")?
+        let err = download_error_of(DownloadArgs { url: DL_SONG_URL, dir: .Some(td.path()) })
+        std.r#test.TempDir.close(move td)?
+        assert err is .Some(.Page { .. })
+    }
+}
+
+test "download rejects a bad format value" {
+    provide { http.Client.Stub(.empty()), std.sys.Host } {
+        let err = download_error_of(DownloadArgs { url: DL_SONG_URL, format: .Some("flac") })
+        assert err is .Some(.Format { .. })
+    }
+}
+
+test "download fetch_bytes fails when the body exceeds the cap" {
+    provide { http.Client.Stub(.empty()) } {
+        let body: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/big" }, 200, body)
+        let hit = try {
+            let _ = fetch_bytes("https://cdn.example.test/big", 4)?
+            false
+        } catch {
+            DownloadError.Http { .. } => true,
+            _ => ?,
+        }
+        assert hit
+    }
+}
+
+test "download saves plaintext m4a and jpeg from the stub" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("testdata/suno-song-page.json")?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/song/$DL_SONG_ID", 200, page)
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: DL_AUDIO_PATH }, 200, plain_m4a()?)
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: DL_COVER_PATH }, 200, jpeg_bytes()?)
+            let td = std.r#test.TempDir.with_prefix("bloodsuno-dl")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let summary = download_track(DownloadArgs { url: DL_SONG_URL, dir: .Some(td.path()) })?
+            let audio_path = "${td.path()}/$DL_STEM.m4a"
+            let cover_path = "${td.path()}/$DL_STEM.jpeg"
+            assert std.sys.Fs.exists(audio_path)?
+            assert std.sys.Fs.exists(cover_path)?
+            assert mango.verify_ftyp(std.sys.Fs.read(audio_path)?)
+            assert std.sys.Fs.read(cover_path)? == jpeg_bytes()?
+            assert summary.contains(audio_path)
+            assert summary.contains("Peace in My Head - AG")
+            let reqs = http.ClientStubCtrl.requests()
+            let saw_audio_cap = false
+            for req in reqs {
+                if req.url.contains(DL_AUDIO_PATH) {
+                    assert req.method == http.Method.Get
+                    assert req.max_response_bytes == AUDIO_MAX_BYTES
+                    saw_audio_cap = true
+                }
+            }
+            assert saw_audio_cap
+        }
+    }
+}
+
+test "download reports a decrypt error when mango rights are garbage" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("testdata/suno-song-page.json")?
+        let cipher = mango.decrypt_ctr(
+            plain_m4a()?,
+            [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3],
+            [2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9, 0, 4, 5],
+        )?
+        assert !mango.verify_ftyp(cipher)
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/song/$DL_SONG_ID", 200, page)
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: DL_AUDIO_PATH }, 200, cipher)
+            http.ClientStubCtrl.on_post("/api/mango/rights", 200, "{\"key\":\"AAAA\",\"iv\":\"AAAA\",\"glt\":\"x\"}")
+            let td = std.r#test.TempDir.with_prefix("bloodsuno-dl")?
+            let err = download_error_of(DownloadArgs { url: DL_SONG_URL, dir: .Some(td.path()) })
+            std.r#test.TempDir.close(move td)?
+            assert err is .Some(.Decrypt { .. })
+        }
+    }
+}
+
+test "download decrypts encrypted stub audio through mango" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("testdata/suno-song-page.json")?
+        let plain = plain_m4a()?
+        let audio_key: [u8; 16] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+        let audio_iv: [u8; 16] = [2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9, 0, 4, 5]
+        let cipher = mango.decrypt_ctr(plain, audio_key, audio_iv)?
+        assert !mango.verify_ftyp(cipher)
+        let glt: str = "glt-fixture-123"
+        let gcm_key: [u8; 32] = std.crypto.sha256(std.text.into_bytes(glt.clone()))
+        let aad: [u8] = std.text.into_bytes(DL_SONG_ID.clone())
+        let key_blob = seal_blob(gcm_key, aad, audio_key, 0)?
+        let iv_blob = seal_blob(gcm_key, aad, audio_iv, 100)?
+        let rights_body = "{\"key\":\"$key_blob\",\"iv\":\"$iv_blob\",\"glt\":\"$glt\"}"
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/song/$DL_SONG_ID", 200, page)
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: DL_AUDIO_PATH }, 200, cipher)
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: DL_COVER_PATH }, 200, jpeg_bytes()?)
+            http.ClientStubCtrl.on_post("/api/mango/rights", 200, rights_body)
+            let td = std.r#test.TempDir.with_prefix("bloodsuno-dl")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let _ = download_track(DownloadArgs { url: DL_SONG_URL, dir: .Some(td.path()) })?
+            let audio_path = "${td.path()}/$DL_STEM.m4a"
+            assert std.sys.Fs.read(audio_path)? == plain
+        }
+    }
+}
+
+test "download adds a collision suffix instead of overwriting" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("testdata/suno-song-page.json")?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/song/$DL_SONG_ID", 200, page)
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: DL_AUDIO_PATH }, 200, plain_m4a()?)
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: DL_COVER_PATH }, 200, jpeg_bytes()?)
+            let td = std.r#test.TempDir.with_prefix("bloodsuno-dl")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            std.sys.Fs.write("${td.path()}/$DL_STEM.m4a", plain_m4a()?)?
+            std.sys.Fs.write("${td.path()}/$DL_STEM.jpeg", jpeg_bytes()?)?
+            let _ = download_track(DownloadArgs { url: DL_SONG_URL, dir: .Some(td.path()) })?
+            assert std.sys.Fs.exists("${td.path()}/$DL_STEM-2.m4a")?
+            assert std.sys.Fs.exists("${td.path()}/$DL_STEM-2.jpeg")?
+        }
+    }
+}
+
+test "download_track reports a missing cover URL from the no-cover fixture" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("testdata/suno-song-page-no-cover.json")?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/song/$DL_SONG_ID", 200, page)
+            let td = std.r#test.TempDir.with_prefix("bloodsuno-dl")?
+            let err = download_error_of(DownloadArgs { url: DL_SONG_URL, dir: .Some(td.path()) })
+            std.r#test.TempDir.close(move td)?
+            match err {
+                .Some(.Page { detail }) => assert detail.contains("cover"),
+                _ => assert false,
+            }
+        }
+    }
+}

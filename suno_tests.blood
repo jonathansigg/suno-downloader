@@ -14,12 +14,13 @@ priv const TEST_COVER_URL: str = "https://cdn2.suno.ai/image_large_5753eb86-739e
 /// after it. Exercises anchoring and two-level escape decoding.
 priv const SYNTHETIC_PAGE: str = r#"{\"queries\":[{\"dehydratedAt\":1,\"state\":{\"data\":{\"status\":\"complete\",\"id\":\"11111111-2222-3333-4444-555555555555\",\"title\":\"Quote \\\"Test\\\" Song\",\"play_count\":0,\"media_urls\":[{\"url\":\"https://cdn1.example.come/1/clip/11111111-2222-3333-4444-555555555555.m4a\",\"content_type\":\"m4a-opus\",\"delivery\":\"progressive\",\"encoding\":\"1.0.0\"}],\"display_name\":\"Quoter\",\"handle\":\"quoter\",\"image_large_url\":\"https://cdn2.example.come/image_large_11111111.jpg\"}}}}]}"#
 
-fn invalid_song_url(url: str) -> bool {
+fn invalid_song_url(url: str) -> bool fails { SunoError } {
     try {
         let _ = parse_song_url(url)?
         false
     } catch {
-        _ => true
+        SunoError.InvalidSongUrl { .. } => true,
+        _ => ?,
     }
 }
 
@@ -29,14 +30,14 @@ test "suno parse_song_url accepts song links" {
 }
 
 test "suno parse_song_url rejects non song links" {
-    assert invalid_song_url("http://suno.com/song/$TEST_SONG_ID")
-    assert invalid_song_url("https://clips.suno.com/song/$TEST_SONG_ID")
-    assert invalid_song_url("suno.com/song/$TEST_SONG_ID")
-    assert invalid_song_url("https://suno.com/search?q=x")
-    assert invalid_song_url("https://suno.com/song/not-a-uuid")
-    assert invalid_song_url("https://suno.com/song/$TEST_SONG_ID/extra")
-    assert invalid_song_url("https://suno.com/song/$TEST_SONG_ID?x=1")
-    assert invalid_song_url("")
+    assert invalid_song_url("http://suno.com/song/$TEST_SONG_ID")?
+    assert invalid_song_url("https://clips.suno.com/song/$TEST_SONG_ID")?
+    assert invalid_song_url("suno.com/song/$TEST_SONG_ID")?
+    assert invalid_song_url("https://suno.com/search?q=x")?
+    assert invalid_song_url("https://suno.com/song/not-a-uuid")?
+    assert invalid_song_url("https://suno.com/song/$TEST_SONG_ID/extra")?
+    assert invalid_song_url("https://suno.com/song/$TEST_SONG_ID?x=1")?
+    assert invalid_song_url("")?
 }
 
 test "suno extract_song reads clip fields from the page fixture" {
@@ -72,7 +73,7 @@ test "suno extract_song fails clearly on missing pieces" {
             false
         } catch {
             SunoError.MissingCoverUrl => true,
-            _ => false
+            _ => ?,
         }
         assert missing_cover
     }
@@ -81,7 +82,7 @@ test "suno extract_song fails clearly on missing pieces" {
         false
     } catch {
         SunoError.MissingMediaUrls => true,
-        _ => false
+        _ => ?,
     }
     assert missing_anchor
 }

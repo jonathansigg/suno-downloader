@@ -1,0 +1,144 @@
+namespace bloodsuno.mango
+
+// Offline tests for the Mango pipeline in mango/mango.blood: rights request
+// shape against a stub client, GCM unwrap round-trips and error classes, and
+// the ftyp sanity check. Unwrap fixtures are sealed in-test with public
+// std.crypto.aes_gcm_seal, mirroring the wire format from the proven
+// docs/reference/mango-decrypt.mjs recipe.
+
+/// Seals `plain` under `gcm_key`/`aad` under a fixed nonce prefix and returns
+/// the wire blob — nonce(12) || ciphertext || tag — as standard base64.
+priv fn seal_blob(gcm_key: [u8; 32], aad: [u8], plain: [u8], salt: u64) -> str fails { std.crypto.AeadError } {
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12u64 { nonce[i] = ((i * 13 + salt) & 0xff).to_u8() }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..12u64 { buf.push_byte(nonce[i]) }
+    std.crypto.aes_gcm_seal(gcm_key, nonce, aad, plain, mut buf)?
+    std.enc.base64_str(buf.view_of(), .Standard)
+}
+
+test "mango unwrap: round-trips sealed key and iv blobs" {
+    let glt: str = "glt-fixture-123"
+    let clip: str = "5753eb86-739e-46a7-9cd7-3fc1a51d6e15"
+    let gcm_key: [u8; 32] = std.crypto.sha256(std.text.into_bytes(glt.clone()))
+    let aad: [u8] = std.text.into_bytes(clip.clone())
+    let audio_key: [u8; 16] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+    let audio_iv: [u8; 16] = [2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 1, 4, 2, 1]
+    let key_blob: str = seal_blob(gcm_key, aad, audio_key, 0u64)?
+    let iv_blob: str = seal_blob(gcm_key, aad, audio_iv, 100u64)?
+    let (k, iv): ([u8; 16], [u8; 16]) = unwrap(MangoRights { key: key_blob, iv: iv_blob, glt }, clip)?
+    assert k == audio_key
+    assert iv == audio_iv
+}
+
+test "mango unwrap: classifies bad base64, short blobs, and wrong AAD" {
+    let glt: str = "glt-fixture-123"
+    let clip: str = "5753eb86-739e-46a7-9cd7-3fc1a51d6e15"
+    let gcm_key: [u8; 32] = std.crypto.sha256(std.text.into_bytes(glt.clone()))
+    let aad: [u8] = std.text.into_bytes(clip.clone())
+    let pt16: [u8; 16] = [1; 16]
+    let good_blob: str = seal_blob(gcm_key, aad, pt16, 7u64)?
+
+    // Bad base64 in the key field.
+    let bad_b64: bool = try {
+        let _ = unwrap(MangoRights { key: "!!!!", iv: good_blob.clone(), glt: glt.clone() }, clip)?
+        false
+    } catch {
+        err => match err {
+            MangoError.BadBase64 { which: w } => w == "key",
+            _ => false,
+        },
+    }
+    assert bad_b64
+
+    // Well-formed base64 but too short to be nonce(12) + ct + tag(16).
+    let short: Vec<u8> = std.enc.hex_decode_vec("0000000000000000000000000000000000000000")?
+    let short_blob: str = std.enc.base64_str(short, .Standard)
+    let short_err: bool = try {
+        let _ = unwrap(MangoRights { key: short_blob, iv: good_blob.clone(), glt: glt.clone() }, clip)?
+        false
+    } catch {
+        err => match err {
+            MangoError.BadUnwrap { which: w } => w == "key length",
+            _ => false,
+        },
+    }
+    assert short_err
+
+    // Sealed under `clip` as AAD but opened under a different content id:
+    // the GCM tag must fail.
+    let wrong_aad: bool = try {
+        let _ = unwrap(MangoRights { key: good_blob.clone(), iv: good_blob, glt }, "00000000-0000-0000-0000-000000000000")?
+        false
+    } catch {
+        err => match err {
+            MangoError.BadUnwrap { which: w } => w == "key",
+            _ => false,
+        },
+    }
+    assert wrong_aad
+}
+
+test "mango verify_ftyp: accepts a sane head and rejects junk" {
+    // 32-byte ISO-BMFF head: size 0x20, brand "ftyp", major brand "M4A ".
+    let ok: Vec<u8> = std.enc.hex_decode_vec("00000020667479704d344120000000004d344120")?
+    assert verify_ftyp(ok)
+    // Too short.
+    let short: Vec<u8> = std.enc.hex_decode_vec("000000206674")?
+    assert !verify_ftyp(short)
+    // Box size below 8.
+    let tiny: Vec<u8> = std.enc.hex_decode_vec("000000046674797000000000")?
+    assert !verify_ftyp(tiny)
+    // Wrong brand ("ftyq").
+    let junk: Vec<u8> = std.enc.hex_decode_vec("00000020667479714d344120000000004d344120")?
+    assert !verify_ftyp(junk)
+}
+
+test "mango rights: posts the wire request shape through a stub" {
+    let clip: str = "5753eb86-739e-46a7-9cd7-3fc1a51d6e15"
+    let resp_body: str = "{\"key\":\"a2V5LWJsb2I=\",\"iv\":\"aXYtYmxvYg==\",\"glt\":\"glt-fixture\"}"
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg) } {
+        http.ClientStubCtrl.on_post("/api/mango/rights", 200u16, resp_body)
+        let r: MangoRights = rights(clip)?
+        assert r.key == "a2V5LWJsb2I="
+        assert r.iv == "aXYtYmxvYg=="
+        assert r.glt == "glt-fixture"
+
+        // The request must match the wire shape of the reference recipe.
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req: http.ClientRequest = reqs[0]
+        assert req.method == http.Method.Post
+        assert req.url == MANGO_RIGHTS_URL
+        assert req.headers.get("user-agent") == .Some(MANGO_UA)
+        assert req.headers.get("origin") == .Some(MANGO_ORIGIN)
+        // Same struct, same encoder: identical wire body.
+        let want_body: str = std.json.encode(RightsRequest {
+            content_params: ContentParams { content_id: clip, content_type: "clip" },
+            version: "1.0.0",
+        })
+        match req.body {
+            .Json { data } => assert data == want_body,
+            _ => assert false,
+        }
+    }
+}
+
+test "mango rights: rejects a response with an empty field" {
+    let resp_body: str = "{\"key\":\"\",\"iv\":\"aXYtYmxvYg==\",\"glt\":\"glt-fixture\"}"
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg) } {
+        http.ClientStubCtrl.on_post("/api/mango/rights", 200u16, resp_body)
+        let bad: bool = try {
+            let _ = rights("5753eb86-739e-46a7-9cd7-3fc1a51d6e15")?
+            false
+        } catch {
+            err => match err {
+                MangoError.BadRights { .. } => true,
+                _ => false,
+            },
+        }
+        assert bad
+    }
+}

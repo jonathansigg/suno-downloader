@@ -24,7 +24,7 @@ Every issue gets a type, a priority, an effort size and a status in the project 
 
 ## Set up
 
-You need the [Blood toolchain](https://github.com/BloodApps/BloodSuno), version 0.0.25 or newer, and Git:
+You need the [Blood toolchain](https://github.com/anomalyco/blood), version 0.0.25 or newer, and Git:
 
 ```sh
 git clone https://github.com/<you>/BloodSuno.git

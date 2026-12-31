@@ -2,15 +2,23 @@ namespace bloodsuno
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
-        let session = mcp.Session.new(
-            mcp.Session.Config.new("bloodsuno", "0.1.0"),
-            mcp.Catalog.new()?,
-        )?
-        let runner = mcp.stdio.Runner.new()
-        while runner.next(mut session)? is .Some(_) {
-            ()
+        provide { http.Client.Host } {
+            let session = mcp.Session.new(
+                mcp.Session.Config.new("bloodsuno", "0.1.0"),
+                mcp.Catalog.new(tools: [download_tool()?])?,
+            )?
+            let runner = mcp.stdio.Runner.new()
+            while runner.next(mut session)? is .Some(event) {
+                match move event {
+                    mcp.Event.CallTool(call) => {
+                        let result = handle_tool_call(call)
+                        let _ = session.reply_tool(call.id, move result)
+                    }
+                    _ => ()
+                }
+            }
+            0
         }
-        0
     } catch {
         mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodsuno: $message"); 1 }
         mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bloodsuno: $message"); 1 }
@@ -22,7 +30,7 @@ test "stdio server answers ping and stops at EOF" {
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
         let session = mcp.Session.new(
             mcp.Session.Config.new("bloodsuno", "0.1.0"),
-            mcp.Catalog.new()?,
+            mcp.Catalog.new(tools: [download_tool()?])?,
         )?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(_) {
@@ -31,5 +39,23 @@ test "stdio server answers ping and stops at EOF" {
         assert runner.stop_reason() == .Eof
         let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
         assert lines.len() == 1
+    }
+}
+
+test "stdio server lists download_suno_track" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli\",\"version\":\"1.0\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+        let session = mcp.Session.new(
+            mcp.Session.Config.new("bloodsuno", "0.1.0"),
+            mcp.Catalog.new(tools: [download_tool()?])?,
+        )?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(_) {
+            ()
+        }
+        assert runner.stop_reason() == .Eof
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("download_suno_track")
+        assert text.contains("Download a Suno song")
     }
 }
