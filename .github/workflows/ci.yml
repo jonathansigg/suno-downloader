@@ -23,5 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+      - name: blood pkg fetch
+        run: blood pkg fetch
       - name: blood check and test
         run: sh check.sh
