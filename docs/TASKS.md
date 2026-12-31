@@ -1,6 +1,8 @@
 # BloodSuno — build tasks
 
-The v1 tasks, from [the plan](PLAN.md). Each task gets a GitHub issue when the build starts; the fields below are what the issue carries (type, effort, priority, dependencies). Branches are `issue-<number>-<short-name>`.
+The v1 tasks, from [the plan](PLAN.md). This file is the task store: type, effort, priority and dependencies per task; issues come later, in this repo. Branches are `t<task>-<short-name>` until issues exist, then `issue-<number>-<short-name>`.
+
+BloodSuno lives only in this private repo. The BloodApps repositories (`pkg/http`, `pkg/mcp`, `pkg/tls`, the guidelines) are read-only references and dependencies.
 
 | # | Task | Type | Effort | Priority | Depends on |
 |---|---|---|---|---|---|
