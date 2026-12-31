@@ -1,0 +1,27 @@
+# Runs `blood check` and `blood test` (through check.sh) on every push and pull request.
+# The toolchain version comes from the `toolchain` pin in package.blood.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    name: check and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+      - name: blood check and test
+        run: sh check.sh

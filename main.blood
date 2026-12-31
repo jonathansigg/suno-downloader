@@ -1,0 +1,35 @@
+namespace bloodsuno
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let session = mcp.Session.new(
+            mcp.Session.Config.new("bloodsuno", "0.1.0"),
+            mcp.Catalog.new()?,
+        )?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(_) {
+            ()
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodsuno: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bloodsuno: $message"); 1 }
+    }
+}
+
+test "stdio server answers ping and stops at EOF" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+        let session = mcp.Session.new(
+            mcp.Session.Config.new("bloodsuno", "0.1.0"),
+            mcp.Catalog.new()?,
+        )?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(_) {
+            ()
+        }
+        assert runner.stop_reason() == .Eof
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 1
+    }
+}
