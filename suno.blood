@@ -1,0 +1,478 @@
+/// Song-page extraction for suno.com track downloads.
+///
+/// A song page embeds its TanStack Query state as a flight payload: JSON escaped one level
+/// deep inside the script data (`\"` for `"`, `\\` for `\`, `\uXXXX` for code points). The
+/// clip we want sits under a `"media_urls"` anchor with its audio URL, mango `encoding`
+/// version, and cover image. Extraction therefore runs in two passes:
+///
+/// 1. [[unescape_payload]] converts the flight escapes over the whole page, landing in
+///    "JSON document space" where field anchors are plain `"key":"` strings.
+/// 2. Anchored string scans locate each field relative to the `"media_urls"` anchor — never
+///    byte offsets — and [[read_json_string]] decodes the value's own JSON escapes while it
+///    scans, so a value's closing quote is unambiguous even when the title contains quotes.
+///
+/// Field placement rules (from the real page, see `testdata/suno-song-page.json`):
+/// - `id` and `title` are clip fields *before* the `"media_urls"` anchor; each is the *last*
+///   such key before the anchor.
+/// - `handle` occurs once, *after* the anchor; `display_name` occurs three times (two
+///   model badges precede it), so it is the *last* one before the `handle` position.
+/// - `audio_url`, `encoding`, and `image_large_url` are the *first* occurrences after the
+///   anchor. The clip's top-level `"audio_url"` field is an `…/api/forbidden` dead end that
+///   sits before the anchor and is never consulted.
+///
+/// Audio and cover hosts come from the page, never hardcoded; only the song URL's host is
+/// validated ([[parse_song_url]]).
+namespace bloodsuno
+
+/// A suno.com clip extracted from a song page.
+pub struct SongClip {
+    /// Clip UUID, from the clip's `"id"` field.
+    pub id: str,
+    /// Track title, verbatim from the page.
+    pub title: str,
+    /// Author handle (no `@`), e.g. `arcana91`.
+    pub handle: str,
+    /// Author display name, e.g. `arcana91`.
+    pub display_name: str,
+    /// Direct audio URL from `media_urls[0]`; host varies per page.
+    pub audio_url: str,
+    /// Mango encryption version from `media_urls[0].encoding`, e.g. `1.0.0`.
+    pub encoding: str,
+    /// Large cover image URL from `image_large_url`; host varies per page.
+    pub image_large_url: str,
+}
+
+/// Failures of song-URL validation and page extraction.
+@derive(std.Eq, std.Show)
+pub enum SunoError {
+    /// Not an `https://suno.com/song/<uuid>` (or `www.`) link.
+    InvalidSongUrl { url: str },
+    /// The page has no `"media_urls"` anchor — not a clip song page.
+    MissingMediaUrls,
+    /// No `"id"` clip field before the `"media_urls"` anchor.
+    MissingId,
+    /// No `"title"` clip field before the `"media_urls"` anchor, or it is empty.
+    MissingTitle,
+    /// No `"handle"` field after the anchor, or it is empty.
+    MissingHandle,
+    /// No `"display_name"` field before the `handle`, or it is empty.
+    MissingDisplayName,
+    /// No `"url"` audio field after the anchor, or it is empty.
+    MissingAudioUrl,
+    /// No `"image_large_url"` cover field after the anchor, or it is empty.
+    MissingCoverUrl,
+}
+
+/// Mango `encoding` reported when `media_urls[0]` omits it.
+pub const DEFAULT_ENCODING: str = "1.0.0"
+
+/// Cap for sanitized filename stems (bytes, cut on a UTF-8 char boundary).
+pub const SONG_FILENAME_MAX_BYTES: u64 = 200
+
+/// Response cap for song-page fetches.
+pub const SONG_PAGE_MAX_BYTES: u64 = 8 * 1024 * 1024
+
+/// Browser-like UA; suno.com serves the payload to browsers.
+pub const SONG_PAGE_USER_AGENT: str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+priv const MEDIA_ANCHOR: str = "\"media_urls\":"
+priv const TITLE_ANCHOR: str = "\"title\":\""
+priv const ID_ANCHOR: str = "\"id\":\""
+priv const HANDLE_ANCHOR: str = "\"handle\":\""
+priv const DISPLAY_NAME_ANCHOR: str = "\"display_name\":\""
+priv const URL_ANCHOR: str = "\"url\":\""
+priv const ENCODING_ANCHOR: str = "\"encoding\":\""
+priv const COVER_ANCHOR: str = "\"image_large_url\":\""
+
+/// Validates a song URL and returns its UUID.
+///
+/// Accepts exactly `https://suno.com/song/<uuid>` or `https://www.suno.com/song/<uuid>`,
+/// with a canonical 8-4-4-4-12 hex UUID and no query or fragment.
+pub fn parse_song_url(url: str) -> str fails { SunoError } {
+    if !url.starts_with("https://") {
+        fail SunoError.InvalidSongUrl { url: url.clone() }
+    }
+    let rest = url[8..url.len()]
+    let slash = try { rest.find("/")? } catch {
+        std.NotFound { .. } => fail SunoError.InvalidSongUrl { url: url.clone() }
+    }
+    let host = rest[0..slash]
+    if host != "suno.com" && host != "www.suno.com" {
+        fail SunoError.InvalidSongUrl { url: url.clone() }
+    }
+    let path = rest[slash..rest.len()]
+    if !path.starts_with("/song/") {
+        fail SunoError.InvalidSongUrl { url: url.clone() }
+    }
+    let id = path[6..path.len()]
+    if !is_song_uuid(id) {
+        fail SunoError.InvalidSongUrl { url: url.clone() }
+    }
+    id.clone()
+}
+
+/// Extracts the song clip from a raw song page (flight-escaped or already unescaped).
+pub fn extract_song(page: str) -> SongClip fails { SunoError } {
+    let s = unescape_payload(page)
+
+    let mpos = try { s.find_from(MEDIA_ANCHOR, 0)? } catch {
+        std.NotFound { .. } => fail SunoError.MissingMediaUrls
+    }
+
+    let title = match string_field_before(s, TITLE_ANCHOR, mpos) {
+        .Some(t) => t,
+        .None => fail SunoError.MissingTitle,
+    }
+    if title.len() == 0 {
+        fail SunoError.MissingTitle
+    }
+
+    let id = match string_field_before(s, ID_ANCHOR, mpos) {
+        .Some(t) => t,
+        .None => fail SunoError.MissingId,
+    }
+    if id.len() == 0 {
+        fail SunoError.MissingId
+    }
+
+    let hpos = try { s.find_from(HANDLE_ANCHOR, mpos)? } catch {
+        std.NotFound { .. } => fail SunoError.MissingHandle
+    }
+    // Anchors end with the value's opening quote, so the scan starts one before
+    // `anchor.len()` — at the quote itself.
+    let handle = match read_json_string(s, hpos + HANDLE_ANCHOR.len() - 1) {
+        .Some(t) => t,
+        .None => fail SunoError.MissingHandle,
+    }
+    if handle.len() == 0 {
+        fail SunoError.MissingHandle
+    }
+
+    let display_name = match string_field_before(s, DISPLAY_NAME_ANCHOR, hpos) {
+        .Some(t) => t,
+        .None => fail SunoError.MissingDisplayName,
+    }
+    if display_name.len() == 0 {
+        fail SunoError.MissingDisplayName
+    }
+
+    let audio_url = match string_field_after(s, URL_ANCHOR, mpos) {
+        .Some(t) => t,
+        .None => fail SunoError.MissingAudioUrl,
+    }
+    if audio_url.len() == 0 {
+        fail SunoError.MissingAudioUrl
+    }
+
+    let enc = string_field_after(s, ENCODING_ANCHOR, mpos)
+    let encoding = match enc {
+        .Some(t) => if t.len() > 0 { t } else { DEFAULT_ENCODING },
+        .None => DEFAULT_ENCODING,
+    }
+
+    let cover = match string_field_after(s, COVER_ANCHOR, mpos) {
+        .Some(t) => t,
+        .None => fail SunoError.MissingCoverUrl,
+    }
+    if cover.len() == 0 {
+        fail SunoError.MissingCoverUrl
+    }
+
+    SongClip {
+        id,
+        title,
+        handle,
+        display_name,
+        audio_url,
+        encoding,
+        image_large_url: cover,
+    }
+}
+
+/// Fetches a song page for `url` (validating it first) and returns the raw HTML.
+pub fn fetch_song_page(url: str) -> str needs { http.Client } fails { SunoError, http.ClientError, http.InvalidHeader } {
+    let _ = parse_song_url(url)?
+    let req = http.ClientRequest.get(url)
+        .with_header("User-Agent", SONG_PAGE_USER_AGENT)?
+        .with_max_response_bytes(SONG_PAGE_MAX_BYTES)
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    std.text.from_utf8_lossy(resp.body)
+}
+
+/// Builds the download filename stem `<handle> - <title>` (no extension).
+///
+/// Each component is sanitized: `/` becomes `-`, control bytes are dropped, and leading
+/// dots and spaces are trimmed. If the title sanitizes to empty the clip `id` takes its
+/// place, so the stem stays `<handle> - <id>`. The whole stem is capped at
+/// [[SONG_FILENAME_MAX_BYTES]] bytes on a UTF-8 char boundary. Collision suffixes are
+/// [[unique_path]]'s job; the extension belongs to the caller (T4).
+pub fn song_filename(handle: str, title: str, id: str) -> str {
+    let h = sanitize_component(handle)
+    let t0 = sanitize_component(title)
+    let t = if t0.len() == 0 { sanitize_component(id) } else { t0 }
+    let base = if h.len() > 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_str(h)
+        b.push_str(" - ")
+        b.push_str(t)
+        std.text.from_utf8_lossy(b.view_of())
+    } else {
+        t
+    }
+    if base.len() <= SONG_FILENAME_MAX_BYTES {
+        return base
+    }
+    let cut = SONG_FILENAME_MAX_BYTES
+    while cut > 0 && !base.is_char_boundary(cut) {
+        cut -= 1
+    }
+    base[0..cut].clone()
+}
+
+/// Returns `dir/name`, or `dir/name-2`, `dir/name-3`, … while that path exists.
+///
+/// `name` is the full filename including extension (e.g. `song.m4a`); the collision suffix
+/// goes before the extension (`song-2.m4a`). T4 passes [[song_filename]]'s stem plus
+/// extension and gets a collision-free path back.
+pub fn unique_path(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dot = try { name.rfind(".")? } catch {
+        std.NotFound { .. } => name.len()
+    }
+    let candidate = name.clone()
+    let n: u64 = 2
+    while std.sys.Fs.exists("$dir/$candidate")? {
+        let b = std.bytes.Bytes.new()
+        if dot < name.len() {
+            b.push_str(name[0..dot])
+            b.push_str("-$n")
+            b.push_str(name[dot..name.len()])
+        } else {
+            b.push_str("$name-$n")
+        }
+        candidate = std.text.from_utf8_lossy(b.view_of())
+        n += 1
+    }
+    "$dir/$candidate"
+}
+
+/// Converts flight-payload escapes to JSON document space: `\"` `\\` `\/` `\b` `\f` `\n`
+/// `\r` `\t` become their characters, `\uXXXX` (with surrogate pairs) becomes UTF-8. An
+/// unrecognized `\X` keeps the backslash and retries at `X`.
+pub fn unescape_payload(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 0x5C && i + 1 < n {
+            i += push_escape(mut out, s, i)
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decodes the escape at `s[at] == '\\'` into `out`, returning bytes consumed.
+/// Caller guarantees `at + 1 < s.len()`.
+fn push_escape(mut out: std.bytes.Bytes, s: str, at: u64) -> u64 {
+    let e = s.byte(at + 1)
+    if e == '"' || e == 0x5C || e == '/' {
+        out.push_byte(e)
+        2
+    } else if e == 'n' {
+        out.push_byte(10)
+        2
+    } else if e == 'r' {
+        out.push_byte(13)
+        2
+    } else if e == 't' {
+        out.push_byte(9)
+        2
+    } else if e == 'b' {
+        out.push_byte(8)
+        2
+    } else if e == 'f' {
+        out.push_byte(12)
+        2
+    } else if e == 'u' && at + 6 <= s.len() {
+        match hex4(s, at + 2) {
+            .None => {
+                out.push_byte(0x5C)
+                1
+            }
+            .Some(hi) => {
+                if hi >= 0xD800
+                    && hi <= 0xDBFF
+                    && at + 12 <= s.len()
+                    && s.byte(at + 6) == 0x5C
+                    && s.byte(at + 7) == 'u'
+                {
+                    match hex4(s, at + 8) {
+                        .None => {
+                            push_codepoint(mut out, 0xFFFD)
+                            6
+                        }
+                        .Some(low) => {
+                            if low >= 0xDC00 && low <= 0xDFFF {
+                                push_codepoint(mut out, 0x10000 + (hi - 0xD800) * 0x400 + (low - 0xDC00))
+                                12
+                            } else {
+                                push_codepoint(mut out, 0xFFFD)
+                                6
+                            }
+                        }
+                    }
+                } else if hi >= 0xD800 && hi <= 0xDFFF {
+                    push_codepoint(mut out, 0xFFFD)
+                    6
+                } else {
+                    push_codepoint(mut out, hi)
+                    6
+                }
+            }
+        }
+    } else {
+        out.push_byte(0x5C)
+        1
+    }
+}
+
+/// Reads the JSON string starting at `s[at] == '"'`: `\X` pairs are skipped (decoded into
+/// `out`), the first unescaped `"` ends the value. `None` when `at` is not a quote or the
+/// value never closes.
+fn read_json_string(s: str, at: u64) -> Option<str> {
+    if at >= s.len() || s.byte(at) != '"' {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = at + 1
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x5C && i + 1 < n {
+            i += push_escape(mut out, s, i)
+        } else if b == '"' {
+            return .Some(std.text.from_utf8_lossy(out.view_of()))
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Value of the string field whose `anchor` (including the value's opening quote) first
+/// occurs at or after `from`.
+fn string_field_after(s: str, anchor: str, from: u64) -> Option<str> {
+    let i = try { s.find_from(anchor, from)? } catch {
+        std.NotFound { .. } => return .None
+    }
+    read_json_string(s, i + anchor.len() - 1)
+}
+
+/// Value of the string field whose `anchor` last occurs before `until` (absolute offset).
+fn string_field_before(s: str, anchor: str, until: u64) -> Option<str> {
+    let i = try { s[0..until].rfind(anchor)? } catch {
+        std.NotFound { .. } => return .None
+    }
+    read_json_string(s, i + anchor.len() - 1)
+}
+
+/// Sanitizes one filename component: `/` → `-`, control bytes dropped, leading dots and
+/// spaces trimmed.
+fn sanitize_component(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 0x2F {
+            out.push_byte(0x2D)
+        } else if b < 0x20 || b == 0x7F {
+            ()
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let v = out.view_of()
+    let start: u64 = 0
+    while start < v.len() && (v[start] == 0x2E || v[start] == 0x20) {
+        start += 1
+    }
+    std.text.from_utf8_lossy(out.view_range(start, out.len()))
+}
+
+/// Whether `s` is a canonical UUID: 36 chars, hex except `-` at 8, 13, 18, 23.
+fn is_song_uuid(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 36 {
+        let ok = if i == 8 || i == 13 || i == 18 || i == 23 {
+            s.byte(i) == '-'
+        } else {
+            is_hex(s.byte(i))
+        }
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn is_hex(c: u8) -> bool {
+    ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+}
+
+/// Parses the four hex digits at `s[at]`; `None` when short or non-hex.
+fn hex4(s: str, at: u64) -> Option<u64> {
+    if at + 4 > s.len() {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        match hex_val(s.byte(at + i)) {
+            .None => return .None,
+            .Some(d) => v = v * 16 + d,
+        }
+        i += 1
+    }
+    .Some(v)
+}
+
+fn hex_val(c: u8) -> Option<u64> {
+    if '0' <= c && c <= '9' {
+        .Some((c - '0').to_u64())
+    } else if 'a' <= c && c <= 'f' {
+        .Some((c - 'a').to_u64() + 10)
+    } else if 'A' <= c && c <= 'F' {
+        .Some((c - 'A').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+/// Appends `cp` as UTF-8 to `out`.
+fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}

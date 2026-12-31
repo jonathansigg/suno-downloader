@@ -1,0 +1,149 @@
+/// Tests for [[suno.blood]]: song-URL validation, anchored page extraction (real
+/// `testdata` fixture plus a synthetic page with escaped quotes in the title), flight
+/// unescaping, filename sanitizing and collision choice, and a stub-client page fetch.
+/// Every name carries "suno" so `blood test -k suno` selects this suite.
+namespace bloodsuno
+
+priv const TEST_SONG_ID: str = "5753eb86-739e-46a7-9cd7-3fc1a51d6e15"
+priv const TEST_SONG_URL: str = "https://suno.com/song/5753eb86-739e-46a7-9cd7-3fc1a51d6e15"
+priv const TEST_AUDIO_URL: str = "https://d2lwuy8qc234o3.cloudfront.net/1/clip/5753eb86-739e-46a7-9cd7-3fc1a51d6e15.m4a"
+priv const TEST_COVER_URL: str = "https://cdn2.suno.ai/image_large_5753eb86-739e-46a7-9cd7-3fc1a51d6e15.jpeg"
+
+/// Synthetic flight-escaped page: clip `id` and a quote-containing `title` before the
+/// `"media_urls"` anchor; `handle`, `display_name`, audio `url`, `encoding`, and cover
+/// after it. Exercises anchoring and two-level escape decoding.
+priv const SYNTHETIC_PAGE: str = r#"{\"queries\":[{\"dehydratedAt\":1,\"state\":{\"data\":{\"status\":\"complete\",\"id\":\"11111111-2222-3333-4444-555555555555\",\"title\":\"Quote \\\"Test\\\" Song\",\"play_count\":0,\"media_urls\":[{\"url\":\"https://cdn1.example.come/1/clip/11111111-2222-3333-4444-555555555555.m4a\",\"content_type\":\"m4a-opus\",\"delivery\":\"progressive\",\"encoding\":\"1.0.0\"}],\"display_name\":\"Quoter\",\"handle\":\"quoter\",\"image_large_url\":\"https://cdn2.example.come/image_large_11111111.jpg\"}}}}]}"#
+
+fn invalid_song_url(url: str) -> bool {
+    try {
+        let _ = parse_song_url(url)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+test "suno parse_song_url accepts song links" {
+    assert parse_song_url(TEST_SONG_URL)? == TEST_SONG_ID
+    assert parse_song_url("https://www.suno.com/song/$TEST_SONG_ID")? == TEST_SONG_ID
+}
+
+test "suno parse_song_url rejects non song links" {
+    assert invalid_song_url("http://suno.com/song/$TEST_SONG_ID")
+    assert invalid_song_url("https://clips.suno.com/song/$TEST_SONG_ID")
+    assert invalid_song_url("suno.com/song/$TEST_SONG_ID")
+    assert invalid_song_url("https://suno.com/search?q=x")
+    assert invalid_song_url("https://suno.com/song/not-a-uuid")
+    assert invalid_song_url("https://suno.com/song/$TEST_SONG_ID/extra")
+    assert invalid_song_url("https://suno.com/song/$TEST_SONG_ID?x=1")
+    assert invalid_song_url("")
+}
+
+test "suno extract_song reads clip fields from the page fixture" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("testdata/suno-song-page.json")?
+        let clip = extract_song(page)?
+        assert clip.id == TEST_SONG_ID
+        assert clip.title == "Peace in My Head - AG"
+        assert clip.handle == "arcana91"
+        assert clip.display_name == "arcana91"
+        assert clip.audio_url == TEST_AUDIO_URL
+        assert clip.encoding == "1.0.0"
+        assert clip.image_large_url == TEST_COVER_URL
+    }
+}
+
+test "suno extract_song anchors on media_urls and decodes escaped quotes" {
+    let clip = extract_song(SYNTHETIC_PAGE)?
+    assert clip.id == "11111111-2222-3333-4444-555555555555"
+    assert clip.title == "Quote \"Test\" Song"
+    assert clip.handle == "quoter"
+    assert clip.display_name == "Quoter"
+    assert clip.audio_url == "https://cdn1.example.come/1/clip/11111111-2222-3333-4444-555555555555.m4a"
+    assert clip.encoding == "1.0.0"
+    assert clip.image_large_url == "https://cdn2.example.come/image_large_11111111.jpg"
+}
+
+test "suno extract_song fails clearly on missing pieces" {
+    provide { std.sys.Host } {
+        let no_cover = std.sys.Fs.read_text("testdata/suno-song-page-no-cover.json")?
+        let missing_cover = try {
+            let _ = extract_song(no_cover)?
+            false
+        } catch {
+            SunoError.MissingCoverUrl => true,
+            _ => false
+        }
+        assert missing_cover
+    }
+    let missing_anchor = try {
+        let _ = extract_song("no anchors here")?
+        false
+    } catch {
+        SunoError.MissingMediaUrls => true,
+        _ => false
+    }
+    assert missing_anchor
+}
+
+test "suno unescape_payload decodes flight escapes" {
+    assert unescape_payload(r#"a\"b"#) == "a\"b"
+    assert unescape_payload(r#"c\\d"#) == "c\\d"
+    assert unescape_payload(r#"e\nf"#) == "e\nf"
+    assert unescape_payload(r#"\u0041\u0042"#) == "AB"
+    assert unescape_payload(r#"\ud83c\udfb5"#) == "\u{1f3b5}"
+    // Unrecognized \X keeps the backslash and retries at X.
+    assert unescape_payload(r#"a\qb"#) == "a\\qb"
+    // Lone surrogate becomes U+FFFD.
+    assert unescape_payload(r#"\ud800x"#) == "\u{fffd}x"
+}
+
+test "suno song_filename joins handle and title" {
+    assert song_filename("arcana91", "Peace in My Head - AG", TEST_SONG_ID)
+        == "arcana91 - Peace in My Head - AG"
+}
+
+test "suno song_filename sanitizes components" {
+    assert song_filename("a/b", "c:d", TEST_SONG_ID) == "a-b - c:d"
+    assert song_filename("h", "  .quiet storm", TEST_SONG_ID) == "h - quiet storm"
+    // Title sanitizes to empty: clip id is the fallback.
+    assert song_filename("h", "...", TEST_SONG_ID) == "h - $TEST_SONG_ID"
+    // Control bytes are dropped from both components.
+    let weird = std.bytes.Bytes.new()
+    weird.push_str("a")
+    weird.push_byte(1)
+    weird.push_str("b")
+    weird.push_byte(0x7F)
+    let title = std.text.from_utf8_lossy(weird.view_of())
+    assert song_filename("h", title, TEST_SONG_ID) == "h - ab"
+}
+
+test "suno song_filename caps length on a char boundary" {
+    let ascii = song_filename("h", std.text.repeat("a", 250), TEST_SONG_ID)
+    assert ascii.len() == 200
+    // "h - " is 4 bytes, so 2-byte `é` pairs land exactly on byte 200 (4 + 2*98):
+    // the cap keeps 98 pairs — no flooring needed here.
+    let wide = song_filename("h", std.text.repeat("é", 150), TEST_SONG_ID)
+    assert wide.len() == 200
+    assert wide.is_char_boundary(200)
+}
+
+test "suno unique_path picks the next free suffix" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("suno-out")?
+        std.sys.Fs.write("suno-out/song.m4a", [])?
+        std.sys.Fs.write("suno-out/song-2.m4a", [])?
+        assert unique_path("suno-out", "song.m4a")? == "suno-out/song-3.m4a"
+        assert unique_path("suno-out", "fresh.m4a")? == "suno-out/fresh.m4a"
+    }
+}
+
+test "suno fetch_song_page serves the page through the stub client" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/song/$TEST_SONG_ID", 200, SYNTHETIC_PAGE)
+        let fetched = fetch_song_page(TEST_SONG_URL)?
+        assert fetched == SYNTHETIC_PAGE
+        let clip = extract_song(fetched)?
+        assert clip.title == "Quote \"Test\" Song"
+    }
+}
