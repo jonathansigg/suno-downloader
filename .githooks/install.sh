@@ -34,7 +34,7 @@ for hook in pre-push commit-msg; do
 done
 echo "Installed in $to"
 
-list=${XDG_CONFIG_HOME:-$HOME/.config}/bloodapps/private-words.txt
+list=${XDG_CONFIG_HOME:-$HOME/.config}/suno-downloader/private-words.txt
 if [ ! -e "$list" ]; then
 	mkdir -p "$(dirname "$list")"
 	(

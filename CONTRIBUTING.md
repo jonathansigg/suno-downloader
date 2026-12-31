@@ -1,8 +1,8 @@
-# Contributing to BloodSuno
+# Contributing to Suno Downloader
 
 Thank you for helping. You do not have to write code: a clear bug report, a track link that behaves badly or a better sentence in the docs helps too.
 
-By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Contributions are released under the [MIT license](LICENSE). The [guidelines for every BloodApps app](https://github.com/BloodApps/BloodApps.github.io/blob/main/GUIDELINES.md) hold here too.
+By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Contributions are released under the [MIT license](LICENSE).
 
 ## In short
 
@@ -13,7 +13,7 @@ By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Contribut
 
 ## Your first contribution
 
-1. Look for an issue with the label [good first issue](https://github.com/BloodApps/BloodSuno/labels/good%20first%20issue) or [help wanted](https://github.com/BloodApps/BloodSuno/labels/help%20wanted).
+1. Look for an issue with the label [good first issue](https://github.com/jonathansigg/suno-downloader/labels/good%20first%20issue) or [help wanted](https://github.com/jonathansigg/suno-downloader/labels/help%20wanted).
 2. Write a comment that you want to work on it, so that nobody does the same work twice.
 3. Fork the repository and [set it up](#set-up).
 4. If you get stuck, ask in the issue. Unfinished work in a pull request is fine if the issue says so.
@@ -27,8 +27,8 @@ Every issue gets a type, a priority, an effort size and a status in the project 
 You need the [Blood toolchain](https://github.com/anomalyco/blood), version 0.0.25 or newer, and Git:
 
 ```sh
-git clone https://github.com/<you>/BloodSuno.git
-cd BloodSuno
+git clone https://github.com/<you>/suno-downloader.git
+cd suno-downloader
 blood pkg fetch
 blood check
 blood test

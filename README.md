@@ -1,17 +1,17 @@
-<h1 align="center">BloodSuno</h1>
+<h1 align="center">Suno Downloader</h1>
 
 <p align="center">
   A Model Context Protocol server, written in Blood, that downloads a Suno track and its cover art from a song link.
 </p>
 
 <p align="center">
-  <a href="https://github.com/BloodApps/BloodSuno/actions/workflows/ci.yml"><img src="https://github.com/BloodApps/BloodSuno/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/jonathansigg/suno-downloader/actions/workflows/ci.yml"><img src="https://github.com/jonathansigg/suno-downloader/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
 </p>
 
 <p align="center">
   <a href="docs/PLAN.md">Plan</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="https://github.com/BloodApps/BloodSuno/discussions">Discussions</a>
+  <a href="https://github.com/jonathansigg/suno-downloader/discussions">Discussions</a>
 </p>
 
 ## What it does
@@ -40,8 +40,8 @@ It needs no Suno account and no API key: it reads the song page and takes the me
 You need the [Blood toolchain](https://github.com/anomalyco/blood) 0.0.25 or newer. `wav` and `mp3` also need `ffmpeg` on `PATH`.
 
 ```sh
-git clone https://github.com/BloodApps/BloodSuno.git
-cd BloodSuno
+git clone https://github.com/jonathansigg/suno-downloader.git
+cd suno-downloader
 blood pkg fetch
 blood build -o bloodsuno
 ```
@@ -83,4 +83,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Issues first, then a branch `issue-<numb
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). Suno Downloader is an independent application.

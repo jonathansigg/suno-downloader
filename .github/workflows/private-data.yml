@@ -1,6 +1,5 @@
 # The same check as the git hook in .githooks/, for pushes that skipped it. It runs after the push,
 # so it cannot keep anything private: it only makes sure that somebody notices.
-# The original of this file is in https://github.com/BloodApps/BloodApps.github.io
 name: Private data
 
 on:

@@ -1,8 +1,8 @@
-# BloodSuno — build tasks
+# Suno Downloader — build tasks
 
 The v1 tasks, from [the plan](PLAN.md). This file is the task store: type, effort, priority and dependencies per task; issues come later, in this repo. Branches are `t<task>-<short-name>` until issues exist, then `issue-<number>-<short-name>`.
 
-BloodSuno lives only in this private repo. The BloodApps repositories (`pkg/http`, `pkg/mcp`, `pkg/tls`, the guidelines) are read-only references and dependencies.
+Suno Downloader lives in this private repo. The Blood language packages (`pkg/http`, `pkg/mcp`, `pkg/tls`) are read-only references and dependencies.
 
 | # | Task | Type | Effort | Priority | Depends on |
 |---|---|---|---|---|---|

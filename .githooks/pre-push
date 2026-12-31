@@ -1,7 +1,6 @@
 #!/bin/sh
 # Stops a push that would publish private data. Install it with: sh .githooks/install.sh
-# What it finds, what it cannot find and how to make an exception: GUIDELINES.md in
-# https://github.com/BloodApps/BloodApps.github.io, which also has the original of this file.
+# Exceptions go in .githooks/private-data-allow.txt. Private words stay in the local list.
 #
 #   as a git hook             checks every commit that the push would add
 #   pre-push --range A B      checks the commits of B that A does not have (GitHub Actions)
@@ -209,7 +208,7 @@ my @words;
 
 sub words_file {
 	my $base = $ENV{XDG_CONFIG_HOME} || (($ENV{HOME} || '') . '/.config');
-	return "$base/bloodapps/private-words.txt";
+	return "$base/suno-downloader/private-words.txt";
 }
 
 # The same letter can be one character or a letter and an accent.

@@ -1,6 +1,4 @@
 # The labels of this repository. Issue forms and dependabot.yml may only use names from this list.
-# Labels without "only here" are the same in every BloodApps repository. The original list is in
-# https://github.com/BloodApps/BloodApps.github.io/blob/main/.github/labels.yml
 # Changing this file does not change the labels on GitHub by itself.
 # Priority, status and area are no labels: GitHub has the issue status and the fields Priority and Area
 # for them.

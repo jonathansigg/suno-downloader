@@ -4,7 +4,7 @@
 
 Please do not open a public issue, discussion or pull request for a security problem.
 
-Use the private form instead: [Report a vulnerability](https://github.com/BloodApps/BloodSuno/security/advisories/new). Only you and the maintainer can see it.
+Use the private form instead: [Report a vulnerability](https://github.com/jonathansigg/suno-downloader/security/advisories/new). Only you and the maintainer can see it.
 
 Please include:
 
@@ -12,17 +12,15 @@ Please include:
 - what an attacker can do, and what they need for it
 - the steps or a small example that shows it
 
-BloodSuno is run by one person in spare time, so there is no guaranteed response time. You will get an answer as soon as possible. Please give us time to publish a fix before you write about the problem. If you like, the advisory will name you.
+Suno Downloader is run by one person in spare time, so there is no guaranteed response time. You will get an answer as soon as possible. Please give us time to publish a fix before you write about the problem. If you like, the advisory will name you.
 
 ## Supported versions
 
 | Version | Supported |
 |---|---|
 | Current `main` | Yes |
-| Latest release | Yes, once there is one |
+| Latest release `1.0.0` | Yes |
 | Older releases | No |
-
-There is no release yet.
 
 ## What counts
 
@@ -35,6 +33,6 @@ These areas matter most:
 
 ## Out of scope
 
-- Content of what is downloaded. BloodSuno only moves files.
+- Content of what is downloaded. Suno Downloader only moves files.
 - The MCP client itself.
 - Suno changing its page. That is a bug, not a vulnerability.

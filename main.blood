@@ -4,7 +4,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
         provide { http.Client.Host } {
             let session = mcp.Session.new(
-                mcp.Session.Config.new("bloodsuno", "0.1.0"),
+                mcp.Session.Config.new("bloodsuno", "1.0.0"),
                 mcp.Catalog.new(tools: [download_tool()?])?,
             )?
             let runner = mcp.stdio.Runner.new()
@@ -29,7 +29,7 @@ test "stdio server answers ping and stops at EOF" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
         let session = mcp.Session.new(
-            mcp.Session.Config.new("bloodsuno", "0.1.0"),
+            mcp.Session.Config.new("bloodsuno", "1.0.0"),
             mcp.Catalog.new(tools: [download_tool()?])?,
         )?
         let runner = mcp.stdio.Runner.new()
@@ -46,7 +46,7 @@ test "stdio server lists download_suno_track" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli\",\"version\":\"1.0\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
         let session = mcp.Session.new(
-            mcp.Session.Config.new("bloodsuno", "0.1.0"),
+            mcp.Session.Config.new("bloodsuno", "1.0.0"),
             mcp.Catalog.new(tools: [download_tool()?])?,
         )?
         let runner = mcp.stdio.Runner.new()
