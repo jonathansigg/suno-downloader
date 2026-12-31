@@ -1,0 +1,61 @@
+# The labels of this repository. Issue forms and dependabot.yml may only use names from this list.
+# Labels without "only here" are the same in every BloodApps repository. The original list is in
+# https://github.com/BloodApps/BloodApps.github.io/blob/main/.github/labels.yml
+# Changing this file does not change the labels on GitHub by itself.
+# Priority, status and area are no labels: GitHub has the issue status and the fields Priority and Area
+# for them.
+
+# Type
+- name: "bug"
+  color: "D73A4A"
+  description: "Something does not work as it should"
+- name: "enhancement"
+  color: "A2EEEF"
+  description: "New feature or improvement"
+- name: "documentation"
+  color: "0075CA"
+  description: "README, docs or help texts"
+- name: "question"
+  color: "D876E3"
+  description: "Question, better asked in Discussions"
+- name: "idea"
+  color: "F2CD78"
+  description: "Recorded, not decided and not started"
+
+# Requests from the issue forms, only here
+- name: "app idea"
+  color: "F2CD78"
+  description: "Suggestion for a new app"
+- name: "join"
+  color: "D0112B"
+  description: "Wants to become a member"
+
+# Topic
+- name: "security"
+  color: "EE0701"
+  description: "Protects private data, users or the project"
+- name: "accessibility"
+  color: "F143AB"
+  description: "Barrier that affects people with disabilities"
+- name: "breaking change"
+  color: "B60205"
+  description: "Users have to change something after updating"
+- name: "dependencies"
+  color: "0366D6"
+  description: "Updates of libraries and actions"
+
+# Help
+- name: "good first issue"
+  color: "7057FF"
+  description: "Good for a first contribution"
+- name: "help wanted"
+  color: "008672"
+  description: "Contributors are welcome"
+
+# Closed without work
+- name: "duplicate"
+  color: "CFD3D7"
+  description: "Already reported in another issue"
+- name: "wontfix"
+  color: "FFFFFF"
+  description: "Will not be done, with a reason in the issue"
