@@ -9,10 +9,13 @@ BloodSuno lives only in this private repo. The BloodApps repositories (`pkg/http
 | T1 | Scaffold the Blood package | Task | Medium | High | — |
 | T2 | TLS spike: pick the TLS backend | Task | Small | High | — |
 | T3 | Song extraction and file naming | Task | Medium | High | T1 |
-| T4 | `download_suno_track` tool and MCP server | Task | Large | High | T2, T3 |
+| T6 | Mango decryption (rights, unwrap, AES-CTR) | Task | Medium | High | T2 |
+| T4 | `download_suno_track` tool and MCP server | Task | Large | High | T2, T3, T6 |
 | T5 | Live end-to-end check and release notes | Task | Small | Medium | T4 |
 
-Threads follow the project workflow: one implementer thread per task (sonnet), one review thread (opus) for T1, T3, T4; T2 and T5 are checked inline.
+Threads follow the project workflow: one implementer thread per task (sonnet), one review thread (opus) for T1, T3, T4, T6; T2 and T5 are checked inline.
+
+**Status (Dec 2026):** T1 done — branch `t1-scaffold`, commit `6baf47b` (not pushed); see its section for the forced decisions. T2 running. T3–T6 queued.
 
 ---
 
@@ -29,6 +32,15 @@ Create the package that everything else builds on.
 Subtasks: manifest and deps · entry point that compiles · check script and CI workflow.
 
 Subagent brief: blood skill, `docs/PLAN.md`, the `pkg/http` and `pkg/mcp` READMEs, `blood guide packages`.
+
+**Done** (branch `t1-scaffold`, commit `6baf47b`, `blood check`/`test` green, stdio `ping` answered). Forced decisions made during the build, recorded here:
+
+- Package at the repo root, flat layout (`package.blood` + `main.blood`) — what `blood new` generates; no workspace needed for one package.
+- `mcp.stdio` is a **separate package** (own `package.blood`, `caps: [.Stdio]`); `mcp` alone is the sans-I/O core. Added as a 4th dep.
+- `.Stdio` added to caps (`main` declares `needs { std.sys.Stdio }`).
+- The `http→tls` grant was **dropped**: with `tls` a direct dep, its authority stays on the Dep edge (`blood pkg lock` refuses the redundant grant). Net effect identical — tls still gets `.Fs`.
+- `toolchain: "0.0.25"` pinned; CI uses `anomalyco/blood/.github/actions/setup-blood@v0.0.25`.
+- `Dep`/`Grant` syntax came from `blood pkg add NAME --dry-run` (authoritative; `docs/guide/packages.md` shows a stale `source` field on `Grant` — upstream doc bug).
 
 ## T2 — TLS spike: pick the TLS backend
 
@@ -62,27 +74,48 @@ Subagent brief: blood skill, `docs/PLAN.md`, `/tmp/opencode/suno-research/song.h
 
 The user-visible tool.
 
-- `pkg/mcp` stdio server: Runner/Session, Catalog, one tool `download_suno_track` with schema `{ url: string (required), dir: string (optional) }`, `call.decode<T>()`, `session.reply_tool`.
-- Flow: parse/validate the song URL → fetch the page with a browser User-Agent → extract (T3) → GET audio (never HEAD; CloudFront answers 405) with `max_response_bytes` 96 MiB → GET cover → `make_dir_all` the target dir → write `<name>.m4a` and `<name>.jpeg` with collision suffixes → reply with the two paths and the title.
-- `dir` default `~/Music/Suno`; `~` expanded; errors reply as tool errors with the reason (bad URL, page without media, cap hit, write failure).
+- `pkg/mcp` stdio server: Runner/Session, Catalog, one tool `download_suno_track` with schema `{ url: string (required), dir: string (optional), format: "m4a" | "wav" | "mp3" (optional, default "m4a") }`, `call.decode<T>()`, `session.reply_tool`.
+- Flow: parse/validate the song URL → fetch the page with a browser User-Agent → extract (T3) → GET audio (never HEAD; CloudFront answers 405) with `max_response_bytes` 96 MiB → if the bytes have no `ftyp` at offset 4, decrypt via T6 (rights → unwrap → AES-CTR → `ftyp` re-check) → transcode with `ffmpeg` when `format` ≠ `m4a` (wav: `pcm_s16le` 44.1 kHz; mp3: `libmp3lame -q:a 2`; missing binary → clear tool error) → GET cover → `make_dir_all` the target dir → write `<name>.<ext>` and `<name>.jpeg` with collision suffixes → reply with the paths and the title.
+- `dir` default `~/Music/Suno`; `~` expanded; errors reply as tool errors with the reason (bad URL, page without media, cap hit, decryption failure, missing ffmpeg, write failure).
 - `http.Client.Host` provided in `main` with the TLS backend from T2.
-- Acceptance: `blood test` covers the flow against the stub client (success, bad URL, missing media, cap hit, collision); the server answers `initialize` and `tools/list` over stdio by hand.
+- Acceptance: `blood test` covers the flow against the stub client (success, bad URL, missing media, cap hit, collision, encrypted-bytes→decrypt path, bad format value); the server answers `initialize` and `tools/list` over stdio by hand.
 
-Subtasks: tool schema and decode · download flow with stub · stdio wiring and reply · error paths.
+Subtasks: tool schema and decode · download flow with stub · mango/decrypt wiring · ffmpeg transcode · stdio wiring and reply · error paths.
 
-Subagent brief: blood skill, `docs/PLAN.md`, `pkg/mcp` README (minimal server example), `pkg/http` README, T3's module.
+Subagent brief: blood skill, `docs/PLAN.md` (Mango section), `pkg/mcp` README (minimal server example), `pkg/http` README, T3's module, T6's module.
 
 ## T5 — Live end-to-end check and release notes
 
-- Real run: `download_suno_track` on `https://suno.com/song/183aa807-9fb6-410c-b0e9-0ea945232950` into a temp dir; both files exist, m4a plays (duration matches the page), jpeg opens, names are `<handle> - <title>`.
+- Real run: `download_suno_track` on `https://suno.com/song/183aa807-9fb6-410c-b0e9-0ea945232950` into a temp dir; both files exist, m4a plays (`ffprobe`: duration matches the page — 213.9 s), jpeg opens, names are `<handle> - <title>`.
+- Format runs: same track with `format: "wav"` and `"mp3"` (ffmpeg present on this machine); outputs play, durations match.
 - Second run into the same dir: collision suffix appears, no overwrite.
 - CHANGELOG line under Unreleased; README set-up section verified against the real commands.
-- Acceptance: the two runs done by hand, results named in the PR.
+- Acceptance: the runs done by hand, results named in the PR.
 
 Subagent brief: none (inline check with the maintainer's go).
+
+## T6 — Mango decryption (rights, unwrap, AES-CTR)
+
+The crypto module behind encrypted `media_urls` (plan: "Audio decryption — Suno's Mango DRM"). Pure logic plus fixtures; live rights fetch verified once at the end.
+
+- `mango` module:
+  - `rights(client, content_id, version) -> {key, iv, glt}`: `POST https://studio-api.prod.suno.com/api/mango/rights`, JSON body `{"content_params":{"content_id":…,"content_type":"clip"},"version":…}`, browser User-Agent + `Origin: https://suno.com`. Anonymous (verified live). `version` comes from `media_urls[0].encoding` (currently `"1.0.0"`); default `1.0.0`.
+  - `unwrap(key_blob, iv_blob, glt, content_id) -> (audio_key[16], audio_iv[16])`: standard base64 decode (blobs use `+` `/`); AES-GCM key = `std.crypto.sha256(glt)`; each blob opens with `std.crypto.aes_gcm_open(key, nonce=blob[0:12], aad=content_id, sealed=blob[12:])`.
+  - `decrypt_ctr(data, key, iv) -> data`: **AES-CTR, 128-bit counter, counter starts at iv.** The gap — `std.crypto` exposes GCM only. Resolve in order:
+    1. Rebind the intrinsic: declare `@intrinsic("try_crypto_aes_ctr_xor")` (or the AES-NI block intrinsic) in the package and compile a probe; expanded-key material via the public `AesGcmKey` API if the intrinsic accepts it.
+    2. Pure-Blood AES-128/256 block + CTR wrapper, tested against NIST SP 800-38A CTR-AES vectors.
+    3. `openssl enc -d -aes-128-ctr -K … -iv …` via `std.sys.Process` (last resort).
+  - `verify_ftyp(head) -> bool`: `ftyp` magic at offset 4 with a sane atom size; the decrypt path fails with a named error when this misses.
+- Tests (offline): NIST CTR vectors for whichever AES path is chosen; unwrap round-trip using `std.crypto.aes_gcm_seal` (public) to build fixture blobs; `verify_ftyp` accept/reject; rights request shape against an `http.Client.Stub` (method, URL, body).
+- Live check (once): rights + decrypt for clip `5753eb86-739e-46a7-9cd7-3fc1a51d6e15`; result `ftyp`-valid (`ffprobe` shows ~329.5 s). Reference implementation: `docs/reference/mango-decrypt.mjs` (proven in Node); encrypted samples and the song page in `.references/` (untracked).
+- Acceptance: `blood test -k mango` green; the live decrypt produces a playable m4a.
+
+Subtasks: rights fetch + stub test · unwrap with public GCM · AES-CTR path decision and implementation · ftyp verify and wiring contract for T4.
+
+Subagent brief: blood skill, `docs/PLAN.md` (Mango section, risk 2), `docs/guide/ffi.md` + `std/crypto/aes_gcm.blood` public API (intrinsic probe), NIST SP 800-38A vectors, `docs/reference/mango-decrypt.mjs`.
 
 ---
 
 ## Order
 
-T1 and T2 run in parallel. Then T3. Then T4. Then T5. T2's result is a one-line decision recorded in the plan, not code that stays.
+T1 and T2 run in parallel (T1 done). Then T3 and T6 in parallel — different modules, and T6's logic is stub-testable with its single live check. Then T4. Then T5. T2's result is a one-line decision recorded in the plan, not code that stays.
