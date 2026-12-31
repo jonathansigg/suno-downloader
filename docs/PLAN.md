@@ -126,11 +126,16 @@ English: tool name, description, JSON schema, error and result messages, code co
 
 ## Risks and open questions
 
-1. **TLS backend (build-time spike).** `pkg/http` needs a `pkg/tls` backend:
-   `tls.Unaudited` (pure Blood, explicitly "pre-alpha, unaudited") or `tls.awslc.Sys` +
-   `tls.awslc.Live` (FFI to aws-lc, trusted native, needs `allow_ffi`). Spike both against
-   `suno.com` and the CloudFront host first; prefer `tls.Unaudited` if the handshakes work,
-   else `tls.awslc`. Last resort if both fail: shell out to `curl` via `std.sys.Process`.
+1. **TLS backend (build-time spike).** *Resolved: `tls.Unaudited`.* Spike in `spike/`
+   (throwaway, never pushed) fetched the Suno cover and the CloudFront m4a with
+   verification on; both byte-identical to curl (sha256 match) via
+   `provide { http.Client.Host, tls.Unaudited }`. Fallback `tls.awslc.Sys` +
+   `tls.awslc.Live` (FFI to aws-lc, `allow_ffi: true`) also passed both URLs, so the
+   audited path stays available if Unaudited ever misbehaves. Notes: the `tls.Tls`
+   seam exists from v0.0.27 on (the v0.0.25 tag bakes TLS into `pkg/http`);
+   `pkg/tls/awslc` is not in the v0.0.27 tag — pin `.Git` at rev `89d6d0f` or later;
+   0.0.27 manifests require `source:` on root `Grant`s. curl-via-`std.sys.Process`
+   last resort not needed.
 2. **AES-CTR gap in Blood.** The mango unwrap uses `std.crypto` (SHA-256, AES-GCM — both
    public), but the audio decryption needs AES-CTR, which `std.crypto` keeps private
    (GCM only; the CTR helper is an internal intrinsic). Options in order: rebind the

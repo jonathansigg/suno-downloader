@@ -15,7 +15,7 @@ BloodSuno lives only in this private repo. The BloodApps repositories (`pkg/http
 
 Threads follow the project workflow: one implementer thread per task (sonnet), one review thread (opus) for T1, T3, T4, T6; T2 and T5 are checked inline.
 
-**Status (Dec 2026):** T1 done — branch `t1-scaffold`, commit `6baf47b` (not pushed); see its section for the forced decisions. T2 running. T3–T6 queued.
+**Status (Dec 2026):** T1 done — branch `t1-scaffold`, commit `6baf47b`; see its section for the forced decisions. T2 done — `tls.Unaudited`; see its section. T3–T6 queued.
 
 ---
 
@@ -54,6 +54,14 @@ Answer the one open risk from the plan with a throwaway program, then delete it.
 - Acceptance: both URLs download byte-identical to curl's output; verification on (no skip).
 
 Subagent brief: `pkg/tls` README, `pkg/http` README (backend choice), the two URLs above.
+
+**Done** — decision: **`tls.Unaudited`**. The spike (rebuilt in-repo at `spike/`, gitignored, throwaway) fetched the cover (222,233 B) and the CloudFront m4a (2,572,638 B) with verification on; byte-identical to curl (sha256) in 0.63 s via `provide { http.Client.Host, tls.Unaudited }`. `tls.awslc.Sys` + `tls.awslc.Live` (FFI) also passed both URLs — the audited fallback is proven; curl was never needed.
+
+Notes carried into T4:
+
+- The `tls.Tls` backend seam exists from v0.0.27 on; the v0.0.25 tag bakes TLS into `pkg/http`, and the bare `Client.Host` works there too (also proven byte-identical). The scaffold stays on 0.0.25 unless T4 has a reason to move; only the awslc fallback would force a `.Git` pin (awslc is absent from the v0.0.27 tag; proven at rev `89d6d0f`).
+- 0.0.27 grammar: root `Grant`s require `source:` (0.0.25 rejects it) — the `packages.md` doc describes 0.0.27.
+- `Client.execute` caps at 8 MiB by default → keep `with_max_response_bytes(96 * 1024 * 1024)`; `execute` is single-hop (`execute_with_redirects` exists); no timeouts set in the spike.
 
 ## T3 — Song extraction and file naming
 
