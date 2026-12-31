@@ -15,7 +15,7 @@ BloodSuno lives only in this private repo. The BloodApps repositories (`pkg/http
 
 Threads follow the project workflow: one implementer thread per task (sonnet), one review thread (opus) for T1, T3, T4, T6; T2 and T5 are checked inline.
 
-**Status (Dec 2026):** T1 done — branch `t1-scaffold`, commit `6baf47b`; see its section for the forced decisions. T2 done — `tls.Unaudited`; see its section. T3–T6 queued.
+**Status (Dec 2026):** T1 done — branch `t1-scaffold`, commit `6baf47b`; see its section for the forced decisions. T2 done — `tls.Unaudited`; see its section. T3 done — branch `t3-suno-extraction`, commit `0890b5f`; see its section. T4–T6 queued.
 
 ---
 
@@ -77,6 +77,19 @@ Pure logic plus fixtures; no network in the tests.
 Subtasks: extraction from fixture · filename sanitize and collision · stub-client tests.
 
 Subagent brief: blood skill, `docs/PLAN.md`, `/tmp/opencode/suno-research/song.html` (trimmed fixture), the `pkg/http` README.
+
+**Done** — branch `t3-suno-extraction`, commit `0890b5f` (code + fixtures); `blood test -k suno` green (11 tests), no network in any test. Decisions recorded here:
+
+- Extraction is two passes over the raw page: `unescape_payload` converts the flight escapes (`\"` `\\` `\/`, control letters, `\uXXXX` with surrogate pairs; lone surrogates → U+FFFD) for the whole page, then anchored string scans (`find_from`/`rfind`) locate each field relative to the `"media_urls":` anchor — never byte offsets, no `std.json.Cursor`.
+- Field placement (from the real page): `title` and `id` are the **last** occurrences before the anchor; `handle` the **first** after it; `display_name` the **last** before the handle (two model-badge hits precede it); audio `url`, `encoding`, and `image_large_url` the **first** after it. The clip's top-level `"audio_url"` (`…/api/forbidden` dead end) sits before the anchor and is never consulted.
+- Anchors include the value's opening quote (`"title":"`), so `read_json_string` starts at `anchor.len() - 1` — at the quote itself. It decodes the value's own escapes while scanning, so a title with quotes ends unambiguously.
+- `parse_song_url` is plain string parsing (not `http.parse_url`), returning the canonical 36-char UUID; host limited to `suno.com`/`www.suno.com`. Audio and cover hosts come from the page, never hardcoded.
+- One `SunoError` enum in the `fails` rows: `InvalidSongUrl { url }`, `MissingMediaUrls`, `MissingId`, `MissingTitle`, `MissingHandle`, `MissingDisplayName`, `MissingAudioUrl`, `MissingCoverUrl`. The no-cover fixture fails with `MissingCoverUrl`, not a panic.
+- `song_filename` returns the **stem** (no extension — T4's job); an empty sanitized title falls back to the clip id, keeping the `<handle> - <id>` shape. `unique_path(dir, name)` returns the full path and puts the collision suffix **before** the extension (`song-2.m4a`).
+- Char-literal trap: `'\\'` compared against `s.byte(i)` never matched at runtime — escape comparisons use numeric byte values (`0x5C`) throughout.
+- Fixtures: `.references/page.html` (untracked) trimmed to `testdata/suno-song-page.json` (4,345 B, the escaped query state) and `suno-song-page-no-cover.json` (4,246 B, `image_large_url` field removed).
+
+Carried into T4: `fetch_song_page` is the stub-tested page fetch (browser UA, 8 MiB cap); the audio GET keeps T2's 96 MiB cap. T4 passes `song_filename`'s stem plus extension to `unique_path` and gets the full path back.
 
 ## T4 — `download_suno_track` tool and MCP server
 
