@@ -1,0 +1,298 @@
+/// `download_suno_track`: resolve a song URL, fetch audio and cover, decrypt Mango when
+/// needed, optionally transcode, and write both files under the download directory.
+namespace bloodsuno
+
+/// Response cap for audio downloads (plan: long tracks exceed the 8 MiB default).
+pub const AUDIO_MAX_BYTES: u64 = 96 * 1024 * 1024
+
+/// Response cap for cover-art downloads.
+pub const COVER_MAX_BYTES: u64 = 8 * 1024 * 1024
+
+/// Default folder under `$HOME` when the tool call omits `dir`.
+pub const DEFAULT_DIR_SUFFIX: str = "Music/Suno"
+
+/// MCP tool arguments for `download_suno_track`.
+@derive(std.Json)
+pub struct DownloadArgs {
+    /// Song link: `https://suno.com/song/<uuid>` or the `www.` host.
+    pub url: str,
+    /// Download directory; `~/…` is expanded. Default `$HOME/Music/Suno`.
+    pub dir: Option<str> = .None,
+    /// `m4a` (default), `wav`, or `mp3`.
+    pub format: Option<str> = .None,
+}
+
+/// Failures of the download flow, reported as MCP tool errors.
+@derive(std.Eq, std.Show)
+pub enum DownloadError {
+    /// The song URL failed [[parse_song_url]].
+    BadUrl { url: str },
+    /// The song page could not be fetched or extracted.
+    Page { detail: str },
+    /// An HTTP GET/POST failed, including a response larger than the cap.
+    Http { detail: str },
+    /// Mango rights, unwrap, CTR, or the `ftyp` re-check failed.
+    Decrypt { detail: str },
+    /// `format` was not `m4a`/`wav`/`mp3`, or ffmpeg was missing or failed.
+    Format { detail: str },
+    /// Creating the directory or writing a file failed.
+    Disk { detail: str },
+    /// `$HOME` is unset, so the default directory cannot be formed.
+    MissingHome,
+}
+
+/// Human-readable tool-error text for `e`.
+pub fn download_error_text(e: DownloadError) -> str {
+    match e {
+        .BadUrl { url } => "bad song URL: $url",
+        .Page { detail } => "song page: $detail",
+        .Http { detail } => "HTTP: $detail",
+        .Decrypt { detail } => "decrypt: $detail",
+        .Format { detail } => "format: $detail",
+        .Disk { detail } => "disk: $detail",
+        .MissingHome => "HOME is unset; pass dir or set HOME",
+    }
+}
+
+/// Catalog entry for the single v1 tool.
+pub fn download_tool() -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(
+        "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"https://suno.com/song/<uuid>\"},\"dir\":{\"type\":\"string\",\"description\":\"Download directory; default ~/Music/Suno\"},\"format\":{\"type\":\"string\",\"enum\":[\"m4a\",\"wav\",\"mp3\"],\"description\":\"Audio format; default m4a\"}},\"required\":[\"url\"]}",
+    )?
+    mcp.Tool.new(
+        "download_suno_track",
+        "Download a Suno song and its cover art from a song link.",
+        move schema,
+    )
+}
+
+/// Handles one `tools/call` for this server.
+pub fn handle_tool_call(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if call.name != "download_suno_track" {
+        return mcp.Tool.Result.error("unknown tool: ${call.name}")
+    }
+    let args: DownloadArgs = match try call.decode<DownloadArgs>() {
+        .Ok(a) => a,
+        .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+    }
+    match try download_track(args) {
+        .Ok(text) => mcp.Tool.Result.text(text),
+        .Err(e) => mcp.Tool.Result.error(download_error_text(e)),
+    }
+}
+
+/// Runs the download flow and returns the human-readable summary.
+pub fn download_track(args: DownloadArgs) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DownloadError } {
+    let format = normalize_format(args.format)?
+    let dir = resolve_dir(args.dir)?
+    let page = fetch_page(args.url)?
+    let clip = match try extract_song(page) {
+        .Ok(c) => c,
+        .Err(e) => fail DownloadError.Page { detail: suno_error_text(e) },
+    }
+    let audio = fetch_bytes(clip.audio_url, AUDIO_MAX_BYTES)?
+    if !mango.verify_ftyp(audio) {
+        audio = decrypt_audio(clip.id, clip.encoding, audio)?
+    }
+    let cover = fetch_bytes(clip.image_large_url, COVER_MAX_BYTES)?
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail DownloadError.Disk { detail: "could not create $dir" },
+    }
+    let stem = song_filename(clip.handle, clip.title, clip.id)
+    let audio_path = try { unique_path(dir, "$stem.$format")? } catch {
+        std.sys.IoError { .. } => fail DownloadError.Disk { detail: "could not choose an audio path" },
+    }
+    let cover_path = try { unique_path(dir, "$stem.jpeg")? } catch {
+        std.sys.IoError { .. } => fail DownloadError.Disk { detail: "could not choose a cover path" },
+    }
+    if format == "m4a" {
+        try { std.sys.Fs.write(audio_path, audio)? } catch {
+            std.sys.IoError { .. } => fail DownloadError.Disk { detail: "could not write $audio_path" },
+        }
+    } else {
+        transcode_to(dir, clip.id, audio, audio_path, format)?
+    }
+    try { std.sys.Fs.write(cover_path, cover)? } catch {
+        std.sys.IoError { .. } => fail DownloadError.Disk { detail: "could not write $cover_path" },
+    }
+    "Downloaded \"${clip.title}\" by ${clip.display_name}\nAudio: $audio_path\nCover: $cover_path"
+}
+
+/// GET `url` with the browser UA, following redirects, capped at `max_bytes`.
+pub fn fetch_bytes(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { DownloadError } {
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_header("User-Agent", SONG_PAGE_USER_AGENT)?
+            .with_max_response_bytes(max_bytes)
+    } catch {
+        _ => fail DownloadError.Http { detail: "invalid User-Agent header" },
+    }
+    let resp = match try http.execute_with_redirects(req, http.RedirectConfig {}) {
+        .Ok(r) => r,
+        .Err(e) => fail DownloadError.Http { detail: e.describe() },
+    }
+    let ok = match try resp.filter_status_ok() {
+        .Ok(r) => r,
+        .Err(e) => fail DownloadError.Http { detail: e.describe() },
+    }
+    ok.body
+}
+
+priv fn fetch_page(url: str) -> str needs { http.Client } fails { DownloadError } {
+    match try parse_song_url(url) {
+        .Ok(_) => (),
+        .Err(SunoError.InvalidSongUrl { url: bad }) => fail DownloadError.BadUrl { url: bad },
+        .Err(e) => fail DownloadError.Page { detail: suno_error_text(e) },
+    }
+    try { fetch_song_page(url)? } catch {
+        SunoError.InvalidSongUrl { url: bad } => fail DownloadError.BadUrl { url: bad },
+        SunoError.MissingMediaUrls => fail DownloadError.Page { detail: "page has no media_urls" },
+        SunoError.MissingId => fail DownloadError.Page { detail: "page has no clip id" },
+        SunoError.MissingTitle => fail DownloadError.Page { detail: "page has no title" },
+        SunoError.MissingHandle => fail DownloadError.Page { detail: "page has no handle" },
+        SunoError.MissingDisplayName => fail DownloadError.Page { detail: "page has no display_name" },
+        SunoError.MissingAudioUrl => fail DownloadError.Page { detail: "page has no audio URL" },
+        SunoError.MissingCoverUrl => fail DownloadError.Page { detail: "page has no cover URL" },
+        http.ClientError.Request { .. } => fail DownloadError.Page { detail: "could not fetch song page" },
+        http.ClientError.Response { status, .. } => fail DownloadError.Page { detail: "HTTP $status" },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail DownloadError.Page { detail: "invalid page request header" },
+    }
+}
+
+priv fn decrypt_audio(clip_id: str, encoding: str, data: Vec<u8>) -> Vec<u8> needs { http.Client } fails { DownloadError } {
+    let rights = match try mango.rights(clip_id, encoding) {
+        .Ok(r) => r,
+        .Err(e) => fail DownloadError.Decrypt { detail: mango_error_text(e) },
+    }
+    let (key, iv) = match try mango.unwrap(rights, clip_id) {
+        .Ok(pair) => pair,
+        .Err(e) => fail DownloadError.Decrypt { detail: mango_error_text(e) },
+    }
+    let plain = match try mango.decrypt_ctr(data, key, iv) {
+        .Ok(p) => p,
+        .Err(e) => fail DownloadError.Decrypt { detail: mango_error_text(e) },
+    }
+    if !mango.verify_ftyp(plain) {
+        fail DownloadError.Decrypt { detail: "decrypted audio has no ftyp header" }
+    }
+    plain
+}
+
+priv fn transcode_to(dir: str, clip_id: str, audio: Vec<u8>, dest: str, format: str) -> () needs { std.sys.Fs, std.sys.Process } fails { DownloadError } {
+    ensure_ffmpeg()?
+    let tmp = "$dir/.bloodsuno-$clip_id.m4a"
+    try { std.sys.Fs.write(tmp, audio)? } catch {
+        std.sys.IoError { .. } => fail DownloadError.Disk { detail: "could not write $tmp" },
+    }
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, tmp)
+    if format == "wav" {
+        std.sys.arg(mut cmd, "-acodec")
+        std.sys.arg(mut cmd, "pcm_s16le")
+        std.sys.arg(mut cmd, "-ar")
+        std.sys.arg(mut cmd, "44100")
+    } else {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "libmp3lame")
+        std.sys.arg(mut cmd, "-q:a")
+        std.sys.arg(mut cmd, "2")
+    }
+    std.sys.arg(mut cmd, dest)
+    let ffmpeg_ok = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    let removed = try {
+        std.sys.Fs.remove(tmp)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ffmpeg_ok {
+        if !removed {
+            fail DownloadError.Format { detail: "ffmpeg failed to write $dest (temp $tmp remains)" }
+        }
+        fail DownloadError.Format { detail: "ffmpeg failed to write $dest" }
+    }
+    if !removed {
+        fail DownloadError.Disk { detail: "could not remove $tmp" }
+    }
+}
+
+priv fn ensure_ffmpeg() -> () needs { std.sys.Process } fails { DownloadError } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-version")
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        _ => fail DownloadError.Format { detail: "wav and mp3 need ffmpeg on PATH" },
+    }
+}
+
+priv fn normalize_format(format: Option<str>) -> str fails { DownloadError } {
+    let f = match format {
+        .Some(v) => v.clone(),
+        .None => "m4a",
+    }
+    if f.len() == 0 || f == "m4a" {
+        "m4a"
+    } else if f == "wav" || f == "mp3" {
+        f
+    } else {
+        fail DownloadError.Format { detail: "format must be m4a, wav, or mp3" }
+    }
+}
+
+priv fn resolve_dir(dir: Option<str>) -> str needs { std.sys.Env } fails { DownloadError } {
+    match dir {
+        .Some(d) => expand_dir(d)?,
+        .None => {
+            let home = home_dir()?
+            "$home/$DEFAULT_DIR_SUFFIX"
+        },
+    }
+}
+
+priv fn expand_dir(dir: str) -> str needs { std.sys.Env } fails { DownloadError } {
+    if dir == "~" {
+        home_dir()?
+    } else if dir.starts_with("~/") {
+        let home = home_dir()?
+        let rest = dir[2..dir.len()]
+        "$home/$rest"
+    } else {
+        dir.clone()
+    }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } fails { DownloadError } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0 { h } else { fail DownloadError.MissingHome },
+        .None => fail DownloadError.MissingHome,
+    }
+}
+
+priv fn suno_error_text(e: SunoError) -> str {
+    match e {
+        .InvalidSongUrl { url } => "bad song URL: $url",
+        .MissingMediaUrls => "page has no media_urls",
+        .MissingId => "page has no clip id",
+        .MissingTitle => "page has no title",
+        .MissingHandle => "page has no handle",
+        .MissingDisplayName => "page has no display_name",
+        .MissingAudioUrl => "page has no audio URL",
+        .MissingCoverUrl => "page has no cover URL",
+    }
+}
+
+priv fn mango_error_text(e: mango.MangoError) -> str {
+    match e {
+        .Request { detail } => "rights $detail",
+        .BadBase64 { which } => "bad base64 $which",
+        .BadUnwrap { which } => "unwrap failed ($which)",
+        .BadRights { detail } => "rights $detail",
+    }
+}
