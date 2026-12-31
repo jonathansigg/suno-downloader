@@ -76,7 +76,7 @@ Pure logic plus fixtures; no network in the tests.
 
 Subtasks: extraction from fixture · filename sanitize and collision · stub-client tests.
 
-Subagent brief: blood skill, `docs/PLAN.md`, `/tmp/opencode/suno-research/song.html` (trimmed fixture), the `pkg/http` README.
+Subagent brief: blood skill, `docs/PLAN.md`, `.references/page.html` (full song page for `5753eb86…`, trim to a fixture; the older `/tmp` fixture was lost to a reboot wipe), the `pkg/http` README.
 
 ## T4 — `download_suno_track` tool and MCP server
 
